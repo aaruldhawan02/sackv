@@ -1,0 +1,16 @@
+name: sackv
+channels:
+  - pytorch
+  - nvidia
+  - defaults
+dependencies:
+  - python=3.10
+  - pip
+  - pip:
+    - torch>=2.1
+    - sentence-transformers>=2.7
+    - transformers>=4.40
+    - accelerate>=0.29
+    - numpy>=1.26
+    - pytest>=8.0
+    - pytest-mock>=3.12
