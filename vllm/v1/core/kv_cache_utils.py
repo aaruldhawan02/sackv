@@ -7,9 +7,9 @@ import hashlib
 import os
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, NewType, TypeAlias, overload
+from typing import Any, Dict, List, NewType, Optional, TypeAlias, overload
 
 from vllm import envs
 from vllm.config import VllmConfig
@@ -1686,3 +1686,33 @@ class BlockHashListWithBlockSize:
 
 
 BlockHashList = list[BlockHash] | BlockHashListWithBlockSize
+
+
+# ── SACKV additions ────────────────────────────────────────────────────────
+
+@dataclass
+class ChunkMeta:
+    """Per-chunk state for one active request. Lives for the lifetime of the request.
+
+    token_end is block-aligned (multiple of block_size=16).
+    token_end_real is the actual last token — P2 slices attention up to here.
+    blocks is populated by P4's Block Manager during prefill; starts empty.
+    recent_attention and decode_recency are updated by P2 each decode step.
+    retrieval_score is static after ingestion — never updated.
+    """
+    chunk_id:         int
+    token_start:      int
+    token_end:        int
+    token_end_real:   int
+    doc_id:           str
+    retrieval_score:  float
+    recent_attention: float
+    decode_recency:   int
+    chunk_length:     int
+    position_in_ctx:  float
+    blocks:           List[int] = field(default_factory=list)
+
+
+# chunk_id → ChunkMeta. One ChunkMap per active request.
+# P2 updates values in-place. P4 deletes entries on eviction.
+ChunkMap = Dict[int, ChunkMeta]
