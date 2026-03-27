@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Dict, List, NewType, Optional, TypeAlias, overload
+from typing import Any, Dict, List, NewType, TypeAlias, overload
 
 from vllm import envs
 from vllm.config import VllmConfig
