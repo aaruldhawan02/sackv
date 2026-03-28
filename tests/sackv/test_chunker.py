@@ -385,7 +385,7 @@ def test_paragraph_short_paragraphs_merged(mock_embedder, mock_tokenizer):
     chunk_map = chunker.chunk(tokens=tokens, query_embedding=make_query_embedding())
 
     # Should have fewer chunks than raw paragraph count
-    assert len(chunk_map) < 10
+    assert 1 <= len(chunk_map) < 10
 
 
 def test_paragraph_block_alignment(mock_embedder, paragraph_tokenizer):
