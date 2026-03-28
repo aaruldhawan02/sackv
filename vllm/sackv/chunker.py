@@ -87,7 +87,15 @@ class SemanticChunker:
     # ── Private: strategy methods ────────────────────────────────────────────
 
     def _chunk_fixed(self, tokens: List[int]) -> List[Tuple[int, int, str]]:
-        raise NotImplementedError
+        """Split tokens into fixed-size windows. Last chunk gets the remainder."""
+        spans = []
+        n = len(tokens)
+        i = 0
+        while i < n:
+            end = min(i + self.fixed_window_size, n)
+            spans.append((i, end, f"fixed_{len(spans)}"))
+            i = end
+        return spans
 
     def _chunk_retrieval(
         self,

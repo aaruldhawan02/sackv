@@ -169,3 +169,65 @@ def test_build_chunk_map_position_in_ctx_range(mock_embedder, mock_tokenizer):
 
     for meta in chunk_map.values():
         assert 0.0 <= meta.position_in_ctx <= 1.0
+
+
+# ── Fixed-size strategy ──────────────────────────────────────────────────────
+
+def test_fixed_spans_are_contiguous(mock_embedder, mock_tokenizer):
+    """Chunks must cover the full token range with no gaps and no overlaps."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=mock_tokenizer,
+            strategy="fixed",
+            block_size=16,
+            fixed_window_size=64,
+        )
+
+    tokens = list(range(200))
+    chunk_map = chunker.chunk(tokens=tokens, query_embedding=make_query_embedding())
+
+    metas = sorted(chunk_map.values(), key=lambda m: m.token_start)
+    assert metas[0].token_start == 0
+    for i in range(len(metas) - 1):
+        assert metas[i].token_end_real == metas[i + 1].token_start, (
+            f"Gap or overlap between chunk {metas[i].chunk_id} and {metas[i+1].chunk_id}"
+        )
+    assert metas[-1].token_end_real == len(tokens)
+
+
+def test_fixed_correct_number_of_chunks(mock_embedder, mock_tokenizer):
+    """200 tokens with window=64 → 4 chunks (64, 64, 64, 8)."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=mock_tokenizer,
+            strategy="fixed",
+            block_size=16,
+            fixed_window_size=64,
+        )
+
+    tokens = list(range(200))
+    chunk_map = chunker.chunk(tokens=tokens, query_embedding=make_query_embedding())
+    assert len(chunk_map) == 4  # ceil(200/64) = 4
+
+
+def test_fixed_exact_window_size_produces_equal_chunks(mock_embedder, mock_tokenizer):
+    """256 tokens with window=64 → 4 equal chunks."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=mock_tokenizer,
+            strategy="fixed",
+            block_size=16,
+            fixed_window_size=64,
+        )
+
+    tokens = list(range(256))
+    chunk_map = chunker.chunk(tokens=tokens, query_embedding=make_query_embedding())
+    assert len(chunk_map) == 4
+    for meta in chunk_map.values():
+        assert meta.chunk_length == 64
