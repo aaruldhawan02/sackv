@@ -305,3 +305,103 @@ def test_retrieval_block_alignment(mock_embedder, mock_tokenizer):
     for meta in chunk_map.values():
         assert meta.token_end % 16 == 0
         assert meta.token_end_real <= meta.token_end
+
+
+# ── Paragraph strategy ───────────────────────────────────────────────────────
+
+def test_paragraph_produces_multiple_chunks(mock_embedder, paragraph_tokenizer):
+    """paragraph_tokenizer inserts \\n\\n every 60 tokens — expect multiple chunks."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=paragraph_tokenizer,
+            strategy="paragraph",
+            block_size=16,
+        )
+
+    # 240 tokens → paragraph_tokenizer inserts \n\n at positions 60, 120, 180
+    tokens = list(range(240))
+    chunk_map = chunker.chunk(tokens=tokens, query_embedding=make_query_embedding())
+
+    # Should produce more than 1 chunk
+    assert len(chunk_map) > 1
+
+
+def test_paragraph_spans_contiguous(mock_embedder, paragraph_tokenizer):
+    """Paragraph chunks must cover the full token range with no gaps."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=paragraph_tokenizer,
+            strategy="paragraph",
+            block_size=16,
+        )
+
+    tokens = list(range(240))
+    chunk_map = chunker.chunk(tokens=tokens, query_embedding=make_query_embedding())
+
+    metas = sorted(chunk_map.values(), key=lambda m: m.token_start)
+    assert metas[0].token_start == 0
+    for i in range(len(metas) - 1):
+        assert metas[i].token_end_real == metas[i + 1].token_start
+    assert metas[-1].token_end_real == len(tokens)
+
+
+def test_paragraph_short_paragraphs_merged(mock_embedder, mock_tokenizer):
+    """Paragraphs shorter than MIN_CHUNK_TOKENS (50) are merged with the next."""
+    from vllm.sackv.chunker import SemanticChunker
+    from unittest.mock import MagicMock
+
+    # Tokenizer that inserts \n\n after every 20 tokens (below merge threshold)
+    short_para_tokenizer = MagicMock()
+
+    def fake_decode_short(tokens, **kwargs):
+        words = []
+        for i, t in enumerate(tokens):
+            if i > 0 and i % 20 == 0:
+                words.append("\n\n")
+            words.append(str(t))
+        return " ".join(words)
+
+    def fake_encode_short(text, **kwargs):
+        clean = text.replace("\n\n", " ").replace("  ", " ").strip()
+        return list(range(len(clean.split())))
+
+    short_para_tokenizer.decode.side_effect = fake_decode_short
+    short_para_tokenizer.encode.side_effect = fake_encode_short
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=short_para_tokenizer,
+            strategy="paragraph",
+            block_size=16,
+        )
+
+    # 200 tokens, \n\n every 20 → 10 raw paragraphs of 20 tokens each
+    # All are below MIN_CHUNK_TOKENS=50, so they should be merged
+    tokens = list(range(200))
+    chunk_map = chunker.chunk(tokens=tokens, query_embedding=make_query_embedding())
+
+    # Should have fewer chunks than raw paragraph count
+    assert len(chunk_map) < 10
+
+
+def test_paragraph_block_alignment(mock_embedder, paragraph_tokenizer):
+    """All paragraph chunks must be block-aligned."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=paragraph_tokenizer,
+            strategy="paragraph",
+            block_size=16,
+        )
+
+    tokens = list(range(240))
+    chunk_map = chunker.chunk(tokens=tokens, query_embedding=make_query_embedding())
+
+    for meta in chunk_map.values():
+        assert meta.token_end % 16 == 0
+        assert meta.token_end_real <= meta.token_end

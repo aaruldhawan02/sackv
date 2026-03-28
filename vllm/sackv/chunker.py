@@ -113,7 +113,38 @@ class SemanticChunker:
         ]
 
     def _chunk_paragraph(self, tokens: List[int]) -> List[Tuple[int, int, str]]:
-        raise NotImplementedError
+        """Split on \\n\\n paragraph boundaries.
+
+        Approach: decode full token sequence to text, split on \\n\\n, re-encode
+        each paragraph to get its token count, track cumulative token offset.
+
+        Paragraphs shorter than MIN_CHUNK_TOKENS are merged with the next one
+        to avoid tiny fragments that produce noisy attention signals.
+        """
+        MIN_CHUNK_TOKENS = 50
+
+        full_text = self.tokenizer.decode(tokens, skip_special_tokens=True)
+        raw_paragraphs = full_text.split("\n\n")
+
+        spans: List[Tuple[int, int, str]] = []
+        chunk_start = 0     # token_start of the current chunk being built
+        pending_len = 0     # tokens accumulated in the current (possibly merging) chunk
+
+        for para_idx, para_text in enumerate(raw_paragraphs):
+            para_tokens = self.tokenizer.encode(para_text, add_special_tokens=False)
+            para_len = len(para_tokens)
+
+            pending_len += para_len
+
+            is_last = para_idx == len(raw_paragraphs) - 1
+
+            if pending_len >= MIN_CHUNK_TOKENS or is_last:
+                token_end_real = chunk_start + pending_len
+                spans.append((chunk_start, token_end_real, f"para_{len(spans)}"))
+                chunk_start = token_end_real
+                pending_len = 0
+
+        return spans
 
     # ── Private: shared post-processing ─────────────────────────────────────
 
