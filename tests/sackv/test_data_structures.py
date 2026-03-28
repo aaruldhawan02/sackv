@@ -56,3 +56,19 @@ def test_chunk_meta_fields_are_mutable():
     meta.decode_recency = 5
     assert meta.recent_attention == 0.31
     assert meta.decode_recency == 5
+
+
+def test_kv_cache_block_has_chunk_id_defaulting_to_none():
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    block = KVCacheBlock(block_id=0)
+    assert hasattr(block, "chunk_id")
+    assert block.chunk_id is None
+
+
+def test_kv_cache_block_chunk_id_can_be_assigned():
+    from vllm.v1.core.kv_cache_utils import KVCacheBlock
+
+    block = KVCacheBlock(block_id=0)
+    block.chunk_id = 3
+    assert block.chunk_id == 3

@@ -9,7 +9,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from functools import partial
-from typing import Any, Dict, List, NewType, TypeAlias, overload
+from typing import Any, Dict, List, NewType, Optional, TypeAlias, overload
 
 from vllm import envs
 from vllm.config import VllmConfig
@@ -125,6 +125,9 @@ class KVCacheBlock:
 
     # Whether the block is a null block that should never be cached.
     is_null: bool = False
+
+    # None = system prompt / query (always resident, never evicted)
+    chunk_id: Optional[int] = None
 
     @property
     def block_hash(self) -> BlockHashWithGroupId | None:
