@@ -7,7 +7,7 @@ The resulting ChunkMap is attached to the request and lives until completion.
 from __future__ import annotations
 
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 from sentence_transformers import SentenceTransformer
@@ -39,7 +39,14 @@ class SemanticChunker:
         self.strategy = strategy
         self.block_size = block_size
         self.fixed_window_size = fixed_window_size
-        self.embedder = SentenceTransformer(embed_model)
+        self._embed_model_name = embed_model
+        self._embedder: Optional[SentenceTransformer] = None
+
+    @property
+    def embedder(self) -> SentenceTransformer:
+        if self._embedder is None:
+            self._embedder = SentenceTransformer(self._embed_model_name)
+        return self._embedder
 
     def chunk(
         self,
@@ -112,6 +119,10 @@ class SemanticChunker:
         chunk_map: ChunkMap = {}
 
         for chunk_id, (token_start, token_end_real, doc_id) in enumerate(spans, start=1):
+            assert token_end_real <= total_tokens, (
+                f"span {chunk_id}: token_end_real={token_end_real} exceeds total_tokens={total_tokens}"
+            )
+
             # Block-align: round token_end_real UP to the nearest block boundary
             token_end = math.ceil(token_end_real / self.block_size) * self.block_size
 

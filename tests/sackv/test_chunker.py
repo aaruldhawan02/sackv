@@ -15,10 +15,12 @@ def mock_embedder():
 
     def fake_encode(texts, **kwargs):
         if isinstance(texts, str):
-            texts = [texts]
+            vecs = np.random.default_rng(seed=42).standard_normal((1, 384))
+            norms = np.linalg.norm(vecs, axis=1, keepdims=True)
+            return (vecs / norms)[0]  # return 1D (384,) for single string
         vecs = np.random.default_rng(seed=42).standard_normal((len(texts), 384))
         norms = np.linalg.norm(vecs, axis=1, keepdims=True)
-        return vecs / norms
+        return vecs / norms  # return 2D (N, 384) for list
 
     mock.encode.side_effect = fake_encode
     return mock
@@ -44,8 +46,8 @@ def mock_tokenizer():
 
 @pytest.fixture
 def paragraph_tokenizer():
-    """Tokenizer mock that inserts \\n\\n every 60 tokens when decoding,
-    allowing paragraph strategy tests to produce predictable splits."""
+    """Tokenizer mock that inserts \n\n every 60 tokens when decoding.
+    Used by Task 7 paragraph-strategy tests."""
     mock = MagicMock()
 
     def fake_decode(tokens, **kwargs):
