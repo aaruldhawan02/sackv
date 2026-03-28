@@ -61,7 +61,7 @@ def main():
 
     example = examples[args.example_idx]
     question = example.get("question", example.get("query", ""))
-    paragraphs = example.get("paragraphs", example.get("passages", []))
+    paragraphs = example.get("ctxs", example.get("paragraphs", example.get("passages", [])))
 
     print(f"Query: {question[:100]}{'...' if len(question) > 100 else ''}")
     print(f"Passages: {len(paragraphs)}")
