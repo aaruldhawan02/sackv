@@ -1,0 +1,144 @@
+"""SemanticChunker — segments RAG context into chunks and produces a ChunkMap.
+
+Called once per request at ingestion time, before prefill.
+System prompt and user query tokens are NOT passed in — callers strip them first.
+The resulting ChunkMap is attached to the request and lives until completion.
+"""
+from __future__ import annotations
+
+import math
+from typing import Dict, List, Optional, Tuple
+
+import numpy as np
+from sentence_transformers import SentenceTransformer
+
+from vllm.v1.core.kv_cache_utils import ChunkMeta, ChunkMap
+
+
+class SemanticChunker:
+    """Segments tokenized RAG context into chunks and produces a ChunkMap.
+
+    Args:
+        tokenizer: HuggingFace tokenizer used to decode token IDs to text
+                   (needed for MiniLM embedding and paragraph splitting).
+        strategy: "fixed" | "retrieval" | "paragraph"
+        block_size: Must match vLLM's KV block size (default 16).
+        fixed_window_size: Token window size for strategy="fixed".
+        embed_model: SentenceTransformer model name for retrieval_score.
+    """
+
+    def __init__(
+        self,
+        tokenizer,
+        strategy: str = "paragraph",
+        block_size: int = 16,
+        fixed_window_size: int = 256,
+        embed_model: str = "sentence-transformers/all-MiniLM-L6-v2",
+    ) -> None:
+        self.tokenizer = tokenizer
+        self.strategy = strategy
+        self.block_size = block_size
+        self.fixed_window_size = fixed_window_size
+        self.embedder = SentenceTransformer(embed_model)
+
+    def chunk(
+        self,
+        tokens: List[int],
+        query_embedding: np.ndarray,
+        doc_boundaries: Optional[List[Tuple[int, int]]] = None,
+        doc_ids: Optional[List[str]] = None,
+    ) -> ChunkMap:
+        """Chunk the RAG context tokens and return a ChunkMap.
+
+        Args:
+            tokens: Token IDs for the RAG context portion of the prompt only.
+                    System prompt and query tokens must be stripped by the caller.
+            query_embedding: Precomputed unit-vector embedding of the query.
+                             Used to compute retrieval_score for each chunk.
+            doc_boundaries: Required for strategy="retrieval". List of
+                            (token_start, token_end_real) tuples from the retriever.
+            doc_ids: Required for strategy="retrieval". Document ID per passage.
+        """
+        if self.strategy == "fixed":
+            spans = self._chunk_fixed(tokens)
+        elif self.strategy == "retrieval":
+            if doc_boundaries is None or doc_ids is None:
+                raise ValueError(
+                    "strategy='retrieval' requires doc_boundaries and doc_ids"
+                )
+            spans = self._chunk_retrieval(tokens, doc_boundaries, doc_ids)
+        elif self.strategy == "paragraph":
+            spans = self._chunk_paragraph(tokens)
+        else:
+            raise ValueError(
+                f"Unknown strategy '{self.strategy}'. "
+                "Use 'fixed', 'retrieval', or 'paragraph'."
+            )
+
+        return self._build_chunk_map(spans, tokens, query_embedding)
+
+    # ── Private: strategy methods ────────────────────────────────────────────
+
+    def _chunk_fixed(self, tokens: List[int]) -> List[Tuple[int, int, str]]:
+        raise NotImplementedError
+
+    def _chunk_retrieval(
+        self,
+        tokens: List[int],
+        doc_boundaries: List[Tuple[int, int]],
+        doc_ids: List[str],
+    ) -> List[Tuple[int, int, str]]:
+        raise NotImplementedError
+
+    def _chunk_paragraph(self, tokens: List[int]) -> List[Tuple[int, int, str]]:
+        raise NotImplementedError
+
+    # ── Private: shared post-processing ─────────────────────────────────────
+
+    def _build_chunk_map(
+        self,
+        spans: List[Tuple[int, int, str]],
+        tokens: List[int],
+        query_embedding: np.ndarray,
+    ) -> ChunkMap:
+        """Convert raw spans to a ChunkMap with block alignment and retrieval scores.
+
+        For each span (token_start, token_end_real, doc_id):
+        - token_end is rounded UP to the nearest block_size multiple
+        - retrieval_score = cosine_sim(embed(chunk_text), query_embedding), clipped to [0, 1]
+        - blocks starts empty; P4's Block Manager populates it during prefill
+        """
+        total_tokens = len(tokens)
+        chunk_map: ChunkMap = {}
+
+        for chunk_id, (token_start, token_end_real, doc_id) in enumerate(spans, start=1):
+            # Block-align: round token_end_real UP to the nearest block boundary
+            token_end = math.ceil(token_end_real / self.block_size) * self.block_size
+
+            # Embed chunk text for retrieval_score
+            chunk_tokens = tokens[token_start:token_end_real]
+            chunk_text = self.tokenizer.decode(chunk_tokens, skip_special_tokens=True)
+            chunk_embedding = self.embedder.encode(chunk_text)
+
+            # Cosine similarity, clipped to [0, 1] (cosine can be negative)
+            denom = (
+                np.linalg.norm(chunk_embedding) * np.linalg.norm(query_embedding) + 1e-8
+            )
+            similarity = float(np.dot(chunk_embedding, query_embedding) / denom)
+            retrieval_score = max(0.0, min(1.0, similarity))
+
+            chunk_map[chunk_id] = ChunkMeta(
+                chunk_id=chunk_id,
+                token_start=token_start,
+                token_end=token_end,
+                token_end_real=token_end_real,
+                doc_id=doc_id,
+                retrieval_score=retrieval_score,
+                recent_attention=0.0,
+                decode_recency=0,
+                chunk_length=token_end_real - token_start,
+                position_in_ctx=token_start / total_tokens if total_tokens > 0 else 0.0,
+                blocks=[],  # P4 Block Manager fills this in during prefill
+            )
+
+        return chunk_map
