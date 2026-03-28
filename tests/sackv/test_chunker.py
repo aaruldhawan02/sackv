@@ -231,3 +231,77 @@ def test_fixed_exact_window_size_produces_equal_chunks(mock_embedder, mock_token
     assert len(chunk_map) == 4
     for meta in chunk_map.values():
         assert meta.chunk_length == 64
+
+
+# ── Retrieval-unit aligned strategy ─────────────────────────────────────────
+
+def test_retrieval_uses_provided_boundaries(mock_embedder, mock_tokenizer):
+    """Chunk spans must exactly match the provided doc_boundaries."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=mock_tokenizer, strategy="retrieval", block_size=16
+        )
+
+    tokens = list(range(500))
+    boundaries = [(0, 180), (180, 340), (340, 500)]
+    doc_ids = ["wiki_42", "wiki_07", "wiki_15"]
+    query_emb = make_query_embedding()
+
+    chunk_map = chunker.chunk(
+        tokens=tokens,
+        query_embedding=query_emb,
+        doc_boundaries=boundaries,
+        doc_ids=doc_ids,
+    )
+
+    assert len(chunk_map) == 3
+    metas = sorted(chunk_map.values(), key=lambda m: m.token_start)
+    assert metas[0].token_start == 0
+    assert metas[0].token_end_real == 180
+    assert metas[0].doc_id == "wiki_42"
+    assert metas[1].token_start == 180
+    assert metas[1].token_end_real == 340
+    assert metas[1].doc_id == "wiki_07"
+    assert metas[2].token_start == 340
+    assert metas[2].token_end_real == 500
+    assert metas[2].doc_id == "wiki_15"
+
+
+def test_retrieval_missing_boundaries_raises(mock_embedder, mock_tokenizer):
+    """Must raise ValueError if doc_boundaries is not provided."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=mock_tokenizer, strategy="retrieval", block_size=16
+        )
+
+    with pytest.raises(ValueError, match="doc_boundaries"):
+        chunker.chunk(tokens=list(range(100)), query_embedding=make_query_embedding())
+
+
+def test_retrieval_block_alignment(mock_embedder, mock_tokenizer):
+    """Block alignment applies to retrieval strategy too."""
+    from vllm.sackv.chunker import SemanticChunker
+
+    with patch("vllm.sackv.chunker.SentenceTransformer", return_value=mock_embedder):
+        chunker = SemanticChunker(
+            tokenizer=mock_tokenizer, strategy="retrieval", block_size=16
+        )
+
+    tokens = list(range(400))
+    boundaries = [(0, 90), (90, 250), (250, 400)]
+    doc_ids = ["d1", "d2", "d3"]
+
+    chunk_map = chunker.chunk(
+        tokens=tokens,
+        query_embedding=make_query_embedding(),
+        doc_boundaries=boundaries,
+        doc_ids=doc_ids,
+    )
+
+    for meta in chunk_map.values():
+        assert meta.token_end % 16 == 0
+        assert meta.token_end_real <= meta.token_end

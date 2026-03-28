@@ -103,7 +103,14 @@ class SemanticChunker:
         doc_boundaries: List[Tuple[int, int]],
         doc_ids: List[str],
     ) -> List[Tuple[int, int, str]]:
-        raise NotImplementedError
+        """Use RAG retriever passage boundaries directly as chunk spans.
+        Each retrieved passage becomes one chunk. Boundaries and doc_ids
+        are provided by P3's offline pipeline or the online serving path.
+        """
+        return [
+            (start, end, doc_id)
+            for (start, end), doc_id in zip(doc_boundaries, doc_ids)
+        ]
 
     def _chunk_paragraph(self, tokens: List[int]) -> List[Tuple[int, int, str]]:
         raise NotImplementedError
