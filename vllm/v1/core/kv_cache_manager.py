@@ -1,19 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from __future__ import annotations
+
 import itertools
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, overload
+from typing import TYPE_CHECKING, Literal, overload
 
 from vllm.distributed.kv_events import KVCacheEvent
 from vllm.logger import init_logger
 from vllm.v1.core.kv_cache_coordinator import get_kv_cache_coordinator
 from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_cache_utils import ChunkMap, KVCacheBlock
 from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.metrics.stats import PrefixCacheStats
 from vllm.v1.request import Request
+
+if TYPE_CHECKING:
+    from vllm.sackv.evictor import SemanticEvictor
 
 logger = init_logger(__name__)
 
@@ -511,3 +516,99 @@ class KVCacheManager:
     def new_step_starts(self) -> None:
         """Called when a new step is started."""
         self.coordinator.new_step_starts()
+
+    # ── SACKV additions ───────────────────────────────────────────────────────
+
+    @staticmethod
+    def sackv_tag_blocks(
+        chunk_map: ChunkMap,
+        context_blocks: list[KVCacheBlock],
+        block_size: int,
+    ) -> None:
+        """Tag each KVCacheBlock with its chunk_id and populate chunk_meta.blocks.
+
+        Called once per request after prefill completes. context_blocks must be
+        the ordered list of blocks allocated for the RAG context portion of the
+        request only — system prompt and query blocks must be excluded by the
+        caller (those keep chunk_id=None and are never evicted).
+
+        Block index i covers tokens [i*block_size, (i+1)*block_size) relative
+        to the start of the RAG context, which matches ChunkMeta.token_start /
+        token_end directly because SemanticChunker receives context-only tokens.
+
+        Args:
+            chunk_map: ChunkMap produced by SemanticChunker for this request.
+            context_blocks: Ordered KVCacheBlock list for the RAG context.
+            block_size: vLLM block size in tokens (default 16).
+        """
+        for block_idx, block in enumerate(context_blocks):
+            token_pos = block_idx * block_size
+            for chunk_id, meta in chunk_map.items():
+                if meta.token_start <= token_pos < meta.token_end:
+                    block.chunk_id = chunk_id
+                    meta.blocks.append(block.block_id)
+                    break
+            # If no chunk covers this block it stays chunk_id=None (protected).
+
+    def sackv_maybe_evict(
+        self,
+        request_chunk_maps: dict[str, ChunkMap],
+        evictor: SemanticEvictor,
+        budget_threshold: float = 0.80,
+        eviction_target_frac: float = 0.60,
+    ) -> int:
+        """Check global KV budget and evict chunks across active requests if needed.
+
+        Called at the end of each decode step, strictly after
+        AttentionAggregator.update() has refreshed recent_attention and
+        decode_recency on every ChunkMeta.
+
+        Eviction strategy (Option C — threshold-triggered batch):
+            1. Skip entirely if global usage <= budget_threshold.
+            2. For each request with a ChunkMap, compute eviction_target =
+               blocks needed to bring that request from current usage down to
+               eviction_target_frac of its current block count.
+            3. Score all active chunks via the frozen MLP in one batch.
+            4. Evict lowest-utility chunks atomically until target is met.
+            5. Remove evicted chunk_ids from the ChunkMap so P2's aggregator
+               never references a freed chunk in the next step.
+
+        Args:
+            request_chunk_maps: {request_id: ChunkMap} for all active requests.
+                                 Entries are deleted in-place on eviction.
+            evictor: Loaded SemanticEvictor (frozen MLP).
+            budget_threshold: Global usage fraction that triggers eviction (0.80).
+            eviction_target_frac: Per-request target fraction after eviction (0.60).
+
+        Returns:
+            Total number of KV blocks freed across all requests this step.
+        """
+        if self.usage <= budget_threshold:
+            return 0
+
+        total_freed = 0
+        all_freed_block_ids: set[int] = set()
+
+        for chunk_map in request_chunk_maps.values():
+            if not chunk_map:
+                continue
+
+            current_blocks = sum(len(m.blocks) for m in chunk_map.values())
+            if current_blocks == 0:
+                continue
+
+            eviction_target = current_blocks - int(eviction_target_frac * current_blocks)
+            if eviction_target <= 0:
+                continue
+
+            candidates = evictor.select_candidates(chunk_map, eviction_target)
+
+            for chunk_id in candidates:
+                meta = chunk_map.pop(chunk_id)  # remove before freeing
+                all_freed_block_ids.update(meta.blocks)
+                total_freed += len(meta.blocks)
+
+        if all_freed_block_ids:
+            self.evict_blocks(all_freed_block_ids)
+
+        return total_freed

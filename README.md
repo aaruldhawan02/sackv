@@ -168,37 +168,125 @@ from vllm.v1.core.kv_cache_utils import ChunkMeta, ChunkMap
 
 ---
 
-### P4 — Eviction Policy
+### P4 — Evictor + Block Manager
 
-P4 receives the `ChunkMap` and the list of `KVCacheBlock` objects. P4's job:
+P4 ships three things teammates need to interact with: `sackv_tag_blocks` (call after prefill), `sackv_maybe_evict` (call end of every decode step), and the `SemanticEvictor` (instantiate once at startup).
 
-1. **Assign blocks to chunks** — set `block.chunk_id = chunk_id` for each block after prefill. Also populate `chunk_meta.blocks` with the block IDs.
-2. **Score chunks for eviction** — combine P1's `retrieval_score` with P2's `recent_attention` and `decode_recency` to rank eviction candidates.
-3. **Evict** — when memory pressure hits, delete the lowest-scored chunk from the `ChunkMap` and free its blocks.
+#### Step 1 — Start the server with SACKV enabled
 
-Key contract:
-- `block.chunk_id = None` → **never evict** (system prompt / query)
-- `block.chunk_id = int` → eviction candidate
+```bash
+python -m vllm.entrypoints.openai.api_server \
+    --model meta-llama/Meta-Llama-3-8B \
+    --sackv-enabled \
+    --sackv-evictor-path /path/to/evictor.pt \
+    --sackv-chunk-strategy paragraph \
+    --sackv-budget-threshold 0.80 \
+    --sackv-eviction-target 0.60
+```
+
+If `--sackv-evictor-path` is missing or the file does not exist, startup fails immediately with a `ValueError` — it will not silently proceed.
+
+#### Step 2 — Instantiate the evictor once at startup
 
 ```python
-from vllm.v1.core.kv_cache_utils import ChunkMeta, ChunkMap, KVCacheBlock
+from vllm.sackv.evictor import SemanticEvictor
 
-# Assign blocks to a chunk after prefill:
-for block_id in block_ids_for_chunk:
-    kv_blocks[block_id].chunk_id = chunk_meta.chunk_id
-    chunk_meta.blocks.append(block_id)
+evictor = SemanticEvictor(evictor_path="/path/to/evictor.pt")
+# Raises FileNotFoundError immediately if the file is missing.
+# After this, evictor._model is frozen and in eval mode.
+```
 
-# Evict lowest-scoring chunk:
-worst = min(chunk_map.values(), key=your_score_fn)
-for block_id in worst.blocks:
-    kv_blocks[block_id].chunk_id = None  # mark free
-free_blocks(worst.blocks)
-del chunk_map[worst.chunk_id]
+#### Step 3 — Tag blocks after prefill (once per request)
+
+After vLLM's prefill allocates KV blocks for the RAG context portion of a request, call `sackv_tag_blocks`. Pass only the context blocks — system prompt and query blocks must be excluded by the caller.
+
+```python
+from vllm.v1.core.kv_cache_manager import KVCacheManager
+
+KVCacheManager.sackv_tag_blocks(
+    chunk_map=request.chunk_map,       # ChunkMap from P1's SemanticChunker
+    context_blocks=context_kv_blocks,  # ordered KVCacheBlock list, RAG context only
+    block_size=16,                     # must match vLLM's block size
+)
+# After this call:
+#   block.chunk_id is set for every context block
+#   chunk_meta.blocks is populated for every ChunkMeta
+#   system prompt / query blocks are untouched (chunk_id stays None)
+```
+
+#### Step 4 — Run eviction end of every decode step (after P2)
+
+This must be called **after** `AttentionAggregator.update()` has run for the current step. Calling it before P2 means the MLP scores stale attention signals.
+
+```python
+freed = kv_cache_manager.sackv_maybe_evict(
+    request_chunk_maps=active_chunk_maps,  # {request_id: ChunkMap} for all active requests
+    evictor=evictor,
+    budget_threshold=0.80,
+    eviction_target_frac=0.60,
+)
+# freed: number of KV blocks released this step (0 on most steps)
+# ChunkMap entries for evicted chunks are deleted in-place —
+# P2's aggregator must not reference them in the next step.
+```
+
+`active_chunk_maps` is a plain dict you maintain in the serving loop — add an entry when a request's prefill completes (after `sackv_tag_blocks`), remove the entry when a request finishes.
+
+#### Key contracts
+
+- `block.chunk_id = None` → **never evicted** (system prompt / query tokens)
+- `block.chunk_id = int` → eviction candidate
+- Chunks are **atomic** — `sackv_maybe_evict` always frees all blocks in a chunk or none. There are no partial evictions.
+- The `ChunkMap` is mutated in-place on eviction. After `sackv_maybe_evict` returns, deleted chunk_ids are gone from the map permanently for that request.
+
+#### Import paths
+
+```python
+from vllm.sackv.evictor import SemanticEvictor
+from vllm.sackv.mlp_model import SACKVMlpModel          # P3 uses this for training
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 ```
 
 ---
 
-### P3 — Retrieval Model Training
+### P2 — What You Need From P4
+
+P2 does not call any P4 code directly. The only thing P2 needs to know:
+
+**You must run before `sackv_maybe_evict` within each decode step.** P4's eviction reads `recent_attention` and `decode_recency` that you just wrote. If you run after eviction, P4 scores chunks on stale signals. If P4 runs before you, your aggregator will try to update a chunk that was already deleted from the ChunkMap.
+
+The decode loop wiring must be:
+```python
+# 1. Attention forward pass
+# 2. aggregator.update(attn_weights, chunk_map)   ← P2
+# 3. kv_cache_manager.sackv_maybe_evict(...)      ← P4
+```
+
+The other thing to be aware of: after `sackv_maybe_evict` returns, some chunk_ids will be gone from the ChunkMap. At the start of the **next** decode step your aggregator will naturally skip them because it iterates over `chunk_map.items()` — no special handling needed on your end.
+
+---
+
+### P3 — What You Need From P4
+
+P4 owns `vllm/sackv/mlp_model.py` and laid down the `SACKVMlpModel` architecture. **You must train this exact class** — do not define your own MLP. P4 loads `SACKVMlpModel` at inference time to reconstruct the model from your saved weights. If the architectures don't match, `load_state_dict` will throw a shape mismatch error.
+
+```python
+from vllm.sackv.mlp_model import SACKVMlpModel
+
+model = SACKVMlpModel()
+# ... train with binary cross-entropy ...
+torch.save(model.state_dict(), "evictor.pt")
+```
+
+You also need to match P4's **exact feature normalization** — the same values P4 uses at inference time (in `evictor.py`). If you normalize differently during training, the MLP will score correctly on your training distribution but produce garbage at inference:
+
+| Feature | How P4 normalizes at inference | You must do the same in training |
+|---|---|---|
+| `retrieval_score` | used as-is | used as-is |
+| `recent_attention` | used as-is | used as-is |
+| `decode_recency` | `min(decode_recency / 512, 1.0)` | same |
+| `chunk_length` | `chunk_length / 512` | same |
+| `position_in_ctx` | used as-is | used as-is |
 
 P1's `retrieval_score` is computed using `all-MiniLM-L6-v2` by default. P3 can swap in a fine-tuned model by passing a different `embed_model` path to `SemanticChunker`:
 
@@ -214,23 +302,218 @@ The chunker's `embedder` property handles lazy loading — no other changes need
 
 ---
 
-## Repository Structure (P1 additions only)
+### P5 — What You Need From P4
+
+P5 needs P4's CLI flags to run any SACKV evaluation, and needs P3's `evictor.pt` to exist first. You cannot run ablations without both.
+
+**Launching the server for evaluation:**
+
+```bash
+# SACKV enabled — primary condition
+python -m vllm.entrypoints.openai.api_server \
+    --model meta-llama/Meta-Llama-3-8B \
+    --sackv-enabled \
+    --sackv-evictor-path /path/to/evictor.pt \
+    --sackv-chunk-strategy paragraph \
+    --sackv-budget-threshold 0.80 \
+    --sackv-eviction-target 0.60
+
+# Baseline — SACKV disabled (no other flags needed)
+python -m vllm.entrypoints.openai.api_server \
+    --model meta-llama/Meta-Llama-3-8B
+```
+
+**Ablation sweep — vary these flags across runs:**
+
+```bash
+# Chunking strategy ablation
+--sackv-chunk-strategy paragraph      # primary
+--sackv-chunk-strategy retrieval-unit # ablation
+--sackv-chunk-strategy fixed          # control baseline
+
+# Budget threshold ablation
+--sackv-budget-threshold 0.20
+--sackv-budget-threshold 0.40
+--sackv-budget-threshold 0.60
+```
+
+**Measuring eviction regret:** `sackv_maybe_evict` returns the number of blocks freed each step. To get per-chunk utility scores for eviction regret analysis, call `evictor.score_all(chunk_map)` directly before eviction fires — this gives you `{chunk_id: P(needed=1)}` so you can record the utility of whatever gets evicted.
+
+```python
+from vllm.sackv.evictor import SemanticEvictor
+
+evictor = SemanticEvictor("/path/to/evictor.pt")
+scores = evictor.score_all(chunk_map)  # {chunk_id: float}
+```
+
+---
+
+---
+
+## What Was Implemented (P4 — Evictor + Block Manager)
+
+P4 owns the runtime eviction logic: scoring chunks with a frozen MLP, atomically freeing their KV blocks, tagging blocks after prefill, and the CLI flags that wire everything together.
+
+### MLP Model Template — `vllm/sackv/mlp_model.py`
+
+Defines `SACKVMlpModel` — the architecture P3 trains and P4 loads at inference time. **P3 owns this file and trains it; P4 must not change the architecture without coordinating with P3**, as any change invalidates the saved weights.
+
+```
+Input(5) → Linear(5→64) → ReLU → Linear(64→64) → ReLU → Linear(64→32) → ReLU → Linear(32→1) → Sigmoid
+```
+
+~4,500 parameters. Output is `P(needed=1)` — used directly as the utility score for chunk ranking.
+
+**P3 saves weights with:**
+```python
+torch.save(model.state_dict(), "evictor.pt")
+```
+
+**P4 loads with:**
+```python
+model = SACKVMlpModel()
+model.load_state_dict(torch.load("evictor.pt", weights_only=True))
+model.eval()
+```
+
+---
+
+### SemanticEvictor — `vllm/sackv/evictor.py`
+
+Loaded once at server startup via `--sackv-evictor-path`. Called each decode step after P2's `AttentionAggregator` has updated `recent_attention` and `decode_recency` on every `ChunkMeta`.
+
+**Key methods:**
+
+| Method | Description |
+|---|---|
+| `__init__(evictor_path)` | Loads and validates `evictor.pt`. Raises `FileNotFoundError` immediately if missing. |
+| `score_all(chunk_map)` | One batched forward pass → `{chunk_id: P(needed=1)}`. Higher = keep. |
+| `select_candidates(chunk_map, eviction_target)` | Returns chunk_ids sorted ascending by utility. Selects fewest chunks to free `eviction_target` blocks. Chunks are atomic — never partially evicted. |
+
+**Feature vector (all normalized to [0, 1]):**
+
+| Index | Feature | Source |
+|---|---|---|
+| 0 | `retrieval_score` | P1 chunker — cosine_sim at ingestion |
+| 1 | `recent_attention` | P2 aggregator — EMA (λ=0.9) |
+| 2 | `decode_recency_norm` | P2 aggregator — `min(steps / 512, 1.0)` |
+| 3 | `chunk_length_norm` | P1 chunker — `chunk_length / 512` |
+| 4 | `position_in_ctx` | P1 chunker — `token_start / total_tokens` |
+
+---
+
+### KVCacheManager additions — `vllm/v1/core/kv_cache_manager.py`
+
+Two new methods added to the existing `KVCacheManager` class:
+
+**`sackv_tag_blocks(chunk_map, context_blocks, block_size)` — static method**
+
+Called once after prefill completes. Tags each `KVCacheBlock` with its `chunk_id` and populates `chunk_meta.blocks`. Pass only the RAG context blocks — system prompt and query blocks are excluded by the caller and keep `chunk_id=None`.
+
+```python
+# After prefill, for each request:
+KVCacheManager.sackv_tag_blocks(
+    chunk_map=request.chunk_map,
+    context_blocks=context_kv_blocks,   # RAG context blocks only
+    block_size=16,
+)
+```
+
+**`sackv_maybe_evict(request_chunk_maps, evictor, budget_threshold, eviction_target_frac)` — instance method**
+
+Called at the end of each decode step, strictly after `AttentionAggregator.update()`. Checks global KV usage and runs per-request eviction if the budget threshold is exceeded.
+
+```python
+# End of each decode step (after P2's aggregator update):
+freed = kv_cache_manager.sackv_maybe_evict(
+    request_chunk_maps=active_chunk_maps,   # {request_id: ChunkMap}
+    evictor=semantic_evictor,
+    budget_threshold=0.80,
+    eviction_target_frac=0.60,
+)
+```
+
+Eviction logic:
+1. Skip entirely if `self.usage <= budget_threshold`
+2. For each request: `eviction_target = current_blocks - int(0.60 * current_blocks)`
+3. Score all chunks via frozen MLP in one batch
+4. Evict lowest-utility chunks atomically until target is met
+5. Delete evicted chunk_ids from `ChunkMap` so P2 never references a freed chunk
+
+**Execution order within each decode step (strictly enforced):**
+1. Attention forward pass
+2. `AttentionAggregator.update()` — P2 writes `recent_attention` + `decode_recency`
+3. `sackv_maybe_evict()` — P4 reads those fields, may evict
+
+---
+
+### CLI Flags — `vllm/engine/arg_utils.py`
+
+7 flags added to `EngineArgs` and the `add_cli_args` argument group:
+
+| Flag | Type | Default | Description |
+|---|---|---|---|
+| `--sackv-enabled` | bool | `False` | Enable SACKV eviction |
+| `--sackv-budget-threshold` | float | `0.80` | Global usage fraction that triggers eviction |
+| `--sackv-eviction-target` | float | `0.60` | Per-request target fraction after eviction |
+| `--sackv-chunk-strategy` | str | `paragraph` | `paragraph` / `retrieval-unit` / `fixed` |
+| `--sackv-chunk-size` | int | `256` | Token window for fixed-size strategy only |
+| `--sackv-evictor-path` | str | `None` | Path to `evictor.pt` — required if `--sackv-enabled` |
+| `--sackv-ema-lambda` | float | `0.9` | EMA decay factor for `recent_attention` |
+
+Startup validation in `__post_init__` raises `ValueError` immediately if `--sackv-enabled` is set but `--sackv-evictor-path` is missing or the file does not exist.
+
+---
+
+### Tests — `tests/sackv/test_evictor.py`
+
+23 tests, all run **without a GPU** — the MLP and `torch.load` are bypassed entirely using `object.__new__`.
+
+| Group | Tests | What they verify |
+|---|---|---|
+| `select_candidates` | 6 | Lowest utility evicted first, stops at target, overshoots on large chunks, empty/zero-target edge cases |
+| K computation | 5 | `eviction_target = current_blocks - int(0.60 * current_blocks)` formula + edge cases, skip-below-threshold, fires-above-threshold |
+| Atomicity | 2 | Evicted chunk_ids removed from ChunkMap; `evict_blocks` called with exactly those block IDs |
+| Protected chunks | 3 | `sackv_tag_blocks` assigns correct chunk_ids, populates `meta.blocks`, unmatched blocks stay `chunk_id=None` |
+| CLI validation | 5 | ValueError on missing path, ValueError on missing file, no error when disabled, no error with valid file, ValueError on bad strategy, correct defaults |
+
+```bash
+# P4 tests only
+pytest tests/sackv/test_evictor.py -v
+
+# All SACKV tests (P1 + P4)
+pytest tests/sackv/ -v
+
+# P1 tests only
+pytest tests/sackv/ -v --ignore=tests/sackv/test_evictor.py
+```
+
+---
+
+## Repository Structure
 
 ```
 vllm/
-  v1/core/kv_cache_utils.py   # ChunkMeta, ChunkMap, KVCacheBlock.chunk_id (added at bottom)
+  v1/core/
+    kv_cache_utils.py         # ChunkMeta, ChunkMap, KVCacheBlock.chunk_id  [P1]
+    kv_cache_manager.py       # + sackv_tag_blocks, sackv_maybe_evict        [P4]
   sackv/
     __init__.py
-    chunker.py                # SemanticChunker — all three strategies + _build_chunk_map
+    chunker.py                # SemanticChunker — all 3 strategies           [P1]
+    mlp_model.py              # SACKVMlpModel architecture template           [P3 owns / P4 uses]
+    evictor.py                # SemanticEvictor — loads MLP, scores chunks   [P4]
+  engine/
+    arg_utils.py              # + 7 --sackv-* CLI flags + startup validation [P4]
 
 tests/
   sackv/
     __init__.py
-    test_data_structures.py   # 5 tests for ChunkMeta / KVCacheBlock
-    test_chunker.py           # 15 tests for SemanticChunker strategies
+    test_data_structures.py   # 5 tests — ChunkMeta / KVCacheBlock           [P1]
+    test_chunker.py           # 15 tests — SemanticChunker strategies        [P1]
+    test_evictor.py           # 23 tests — evictor, block manager, CLI       [P4]
 
 offline/
-  smoke_chunker.py            # Manual smoke test on CacheBlend data
+  smoke_chunker.py            # Manual smoke test on CacheBlend data         [P1]
   data/                       # (gitignored) local dataset files
 ```
 

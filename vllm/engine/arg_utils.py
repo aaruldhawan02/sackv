@@ -617,6 +617,15 @@ class EngineArgs:
     fail_on_environ_validation: bool = False
     gdn_prefill_backend: Literal["flashinfer", "triton"] | None = None
 
+    # ── SACKV flags ───────────────────────────────────────────────────────────
+    sackv_enabled: bool = False
+    sackv_budget_threshold: float = 0.80
+    sackv_eviction_target: float = 0.60
+    sackv_chunk_strategy: str = "paragraph"
+    sackv_chunk_size: int = 256
+    sackv_evictor_path: str | None = None
+    sackv_ema_lambda: float = 0.9
+
     def __post_init__(self):
         # support `EngineArgs(compilation_config={...})`
         # without having to manually construct a
@@ -657,6 +666,25 @@ class EngineArgs:
                         tokenizer_id,
                         self.tokenizer,
                     )
+
+        # SACKV: validate evictor path at startup so the error is immediate
+        # rather than surfacing mid-inference.
+        if self.sackv_enabled:
+            if not self.sackv_evictor_path:
+                raise ValueError(
+                    "--sackv-evictor-path is required when --sackv-enabled is set. "
+                    "Run the offline training pipeline (P3) to produce evictor.pt."
+                )
+            import os
+            if not os.path.isfile(self.sackv_evictor_path):
+                raise ValueError(
+                    f"--sackv-evictor-path {self.sackv_evictor_path!r} does not exist."
+                )
+            if self.sackv_chunk_strategy not in ("paragraph", "retrieval-unit", "fixed"):
+                raise ValueError(
+                    f"--sackv-chunk-strategy must be one of: paragraph, retrieval-unit, fixed. "
+                    f"Got: {self.sackv_chunk_strategy!r}"
+                )
 
     @staticmethod
     def add_cli_args(parser: FlexibleArgumentParser) -> FlexibleArgumentParser:
@@ -2227,6 +2255,59 @@ class AsyncEngineArgs(EngineArgs):
             "You can set the minimum log level via `VLLM_LOGGING_LEVEL`.",
         )
         current_platform.pre_register_and_update(parser)
+
+        # ── SACKV arguments ───────────────────────────────────────────────────
+        sackv_group = parser.add_argument_group(
+            title="SACKV",
+            description="Semantic-Aware Chunk-Level KV Eviction (CS598 fork).",
+        )
+        sackv_group.add_argument(
+            "--sackv-enabled",
+            action="store_true",
+            default=False,
+            help="Enable SACKV semantic chunk-level KV cache eviction.",
+        )
+        sackv_group.add_argument(
+            "--sackv-budget-threshold",
+            type=float,
+            default=0.80,
+            help="Global KV cache usage fraction that triggers eviction (default: 0.80).",
+        )
+        sackv_group.add_argument(
+            "--sackv-eviction-target",
+            type=float,
+            default=0.60,
+            help="Per-request block usage fraction to target after eviction (default: 0.60).",
+        )
+        sackv_group.add_argument(
+            "--sackv-chunk-strategy",
+            type=str,
+            default="paragraph",
+            choices=["paragraph", "retrieval-unit", "fixed"],
+            help="Chunking strategy for RAG context segmentation (default: paragraph).",
+        )
+        sackv_group.add_argument(
+            "--sackv-chunk-size",
+            type=int,
+            default=256,
+            help="Token window size for fixed-size chunking strategy (default: 256).",
+        )
+        sackv_group.add_argument(
+            "--sackv-evictor-path",
+            type=str,
+            default=None,
+            help=(
+                "Path to frozen evictor.pt produced by the offline training pipeline. "
+                "Required when --sackv-enabled is set."
+            ),
+        )
+        sackv_group.add_argument(
+            "--sackv-ema-lambda",
+            type=float,
+            default=0.9,
+            help="EMA decay factor for recent_attention updates (default: 0.9).",
+        )
+
         return parser
 
 
