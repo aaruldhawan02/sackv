@@ -200,6 +200,15 @@ cython_debug/
 # DS Store
 .DS_Store
 
+# Offline pipeline artifacts and local data
+offline/output/
+offline/data/
+
+# Local model checkpoints / exports
+*.pt
+*.bin
+*.ckpt
+
 # Results
 *.csv
 

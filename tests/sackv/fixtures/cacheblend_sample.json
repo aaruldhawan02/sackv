@@ -1,0 +1,41 @@
+[
+  {
+    "question": "Who wrote Hamlet?",
+    "answer": "William Shakespeare",
+    "ctxs": [
+      {
+        "id": "doc_hamlet",
+        "title": "Hamlet",
+        "text": "Hamlet is a tragedy written by William Shakespeare."
+      },
+      {
+        "id": "doc_blank",
+        "title": "Blank",
+        "text": "   "
+      }
+    ],
+    "split": "train"
+  },
+  {
+    "question": "",
+    "answer": "Ignored",
+    "ctxs": [
+      {
+        "id": "doc_invalid",
+        "text": "This row should fail validation because the query is empty."
+      }
+    ],
+    "split": "train"
+  },
+  {
+    "question": "What color is the daytime sky?",
+    "answers": ["blue", "Blue"],
+    "ctxs": [
+      {
+        "title": "Sky",
+        "text": "The sky often appears blue during the day."
+      }
+    ],
+    "split": "validation"
+  }
+]
