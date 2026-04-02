@@ -125,20 +125,23 @@ mkdir -p offline/data
 curl -L "https://raw.githubusercontent.com/YaoJiayi/CacheBlend/main/inputs/musique_s.json" \
   -o offline/data/musique_s.json
 
-# Run smoke test (paragraph strategy — primary)
-python offline/smoke_chunker.py \
-  --data offline/data/musique_s.json \
-  --strategy paragraph \
-  --model bert-base-uncased      # swap for meta-llama/Meta-Llama-3-8B if you have HF access
+# Paragraph strategy (primary) — uses gpt2 tokenizer by default, no auth needed
+python offline/smoke_chunker.py --data offline/data/musique_s.json --strategy paragraph
 
 # Fixed strategy (control baseline)
 python offline/smoke_chunker.py --data offline/data/musique_s.json --strategy fixed
 
 # Retrieval strategy (passage-aligned)
 python offline/smoke_chunker.py --data offline/data/musique_s.json --strategy retrieval
+
+# Test multiple examples at once (any strategy)
+python offline/smoke_chunker.py --data offline/data/musique_s.json --strategy paragraph --num-examples 5
+
+# For Llama tokenizer fidelity (requires HF account + Meta license accepted)
+python offline/smoke_chunker.py --data offline/data/musique_s.json --model meta-llama/Meta-Llama-3-8B
 ```
 
-The script prints a `ChunkMap` table and runs all validation assertions. It will exit non-zero if any invariant is violated.
+The script prints a `ChunkMap` table and runs all validation assertions. It exits non-zero if any invariant is violated. With `--num-examples N` it prints a per-example pass/fail summary instead of the full table.
 
 ---
 
