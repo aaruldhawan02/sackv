@@ -433,10 +433,18 @@ def label_traced_chunks(
                 f"Missing OfflineExample for example_id={chunked_example.example_id!r}."
             )
         if key not in trace_by_key:
-            raise ValueError(
-                "Missing TraceBundle for "
-                f"example_id={chunked_example.example_id!r}, strategy={chunked_example.strategy!r}."
+            logger.warning(
+                "Skipping example_id=%r strategy=%r — no trace bundle found (trace stage likely failed).",
+                chunked_example.example_id,
+                chunked_example.strategy,
             )
+            _append_failure(
+                failures_path,
+                chunked_example=chunked_example,
+                chunk_id=None,
+                reason="missing_trace_bundle",
+            )
+            continue
 
         offline_example = example_by_id[chunked_example.example_id]
         trace_bundle = trace_by_key[key]
