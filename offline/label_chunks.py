@@ -61,6 +61,8 @@ class _LabelFeatureSource:
     decode_recency: int
     chunk_length: int
     position_in_ctx: float
+    intra_chunk_diversity: float
+    inter_chunk_diversity: float
 
 
 def _load_trace_bundles_jsonl(path: Path) -> list[TraceBundle]:
@@ -173,6 +175,8 @@ def _build_raw_feature_map(
             )
         ),
         "position_in_ctx": float(_meta_value(runtime_meta, "position_in_ctx", 0.0)),
+        "intra_chunk_diversity": float(_meta_value(runtime_meta, "intra_chunk_diversity", 0.0)),
+        "inter_chunk_diversity": float(_meta_value(runtime_meta, "inter_chunk_diversity", 0.0)),
     }
 
 
@@ -183,6 +187,8 @@ def _build_feature_source(raw_features: dict[str, float]) -> _LabelFeatureSource
         decode_recency=int(raw_features["decode_recency"]),
         chunk_length=int(raw_features["chunk_length"]),
         position_in_ctx=float(raw_features["position_in_ctx"]),
+        intra_chunk_diversity=float(raw_features.get("intra_chunk_diversity", 0.0)),
+        inter_chunk_diversity=float(raw_features.get("inter_chunk_diversity", 0.0)),
     )
 
 

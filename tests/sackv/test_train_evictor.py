@@ -19,12 +19,16 @@ class _FeatureSource:
         decode_recency: int,
         chunk_length: int,
         position_in_ctx: float,
+        intra_chunk_diversity: float = 0.0,
+        inter_chunk_diversity: float = 0.0,
     ) -> None:
         self.retrieval_score = retrieval_score
         self.recent_attention = recent_attention
         self.decode_recency = decode_recency
         self.chunk_length = chunk_length
         self.position_in_ctx = position_in_ctx
+        self.intra_chunk_diversity = intra_chunk_diversity
+        self.inter_chunk_diversity = inter_chunk_diversity
 
 
 def make_labeled_row(*, example_index: int, chunk_id: int, label: int) -> LabeledChunkRow:
@@ -34,6 +38,8 @@ def make_labeled_row(*, example_index: int, chunk_id: int, label: int) -> Labele
         "decode_recency": 8 if label == 1 else 1,
         "chunk_length": 64,
         "position_in_ctx": 0.1 * chunk_id,
+        "intra_chunk_diversity": 0.3,
+        "inter_chunk_diversity": 0.6,
     }
     features = list(
         build_feature_vector(
@@ -160,7 +166,7 @@ class TrainEvictorTest(unittest.TestCase):
             self.assertGreater(len(saved_splits["val_example_ids"]), 0)
 
             saved_meta = json.loads(evictor_meta_path.read_text())
-            self.assertEqual(saved_meta["input_dim"], 5)
+            self.assertEqual(saved_meta["input_dim"], 7)
             self.assertEqual(saved_meta["feature_order"][0], "retrieval_score")
             self.assertEqual(saved_meta["trace_model_name"], "stub-trace-model")
             self.assertEqual(saved_meta["tokenizer_name"], "stub-tokenizer")

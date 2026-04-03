@@ -6,6 +6,7 @@ import argparse
 import copy
 import json
 import logging
+import pickle
 import random
 from collections import Counter, defaultdict
 from dataclasses import dataclass
@@ -36,6 +37,7 @@ from offline.constants import (
     LABEL_DEBUG_PATH,
     LABEL_STATS_PATH,
     LABELS_PATH,
+    LOGREG_PATH,
     METRICS_PATH,
     MUSIQUE_DATA_PATH,
     PROMPT_TEMPLATE_VERSION,
@@ -77,6 +79,8 @@ class _FeatureSource:
     decode_recency: int
     chunk_length: int
     position_in_ctx: float
+    intra_chunk_diversity: float
+    inter_chunk_diversity: float
 
 
 @dataclass
@@ -135,6 +139,8 @@ def _feature_source_from_raw(raw_features: dict[str, float]) -> _FeatureSource:
         decode_recency=int(raw_features["decode_recency"]),
         chunk_length=int(raw_features["chunk_length"]),
         position_in_ctx=float(raw_features["position_in_ctx"]),
+        intra_chunk_diversity=float(raw_features.get("intra_chunk_diversity", 0.0)),
+        inter_chunk_diversity=float(raw_features.get("inter_chunk_diversity", 0.0)),
     )
 
 
@@ -633,6 +639,95 @@ def train_evictor(
     return metrics
 
 
+def train_logreg_baseline(
+    *,
+    labels_path: Path = LABELS_PATH,
+    run_config_path: Path = RUN_CONFIG_PATH,
+    splits_path: Path = SPLITS_PATH,
+    metrics_path: Path = METRICS_PATH,
+    logreg_path: Path = LOGREG_PATH,
+    evictor_meta_path: Path = EVICTOR_META_PATH,
+    failures_path: Path = FAILURES_PATH,
+) -> dict[str, Any]:
+    from sklearn.linear_model import LogisticRegression
+
+    rows = load_usable_training_rows(labels_path)
+    run_config = _load_json(run_config_path)
+    splits = load_or_create_splits(
+        rows=rows,
+        run_config_path=run_config_path,
+        splits_path=splits_path,
+    )
+    train_rows, val_rows = _split_rows_by_example_id(
+        rows,
+        train_example_ids=splits["train_example_ids"],
+        val_example_ids=splits["val_example_ids"],
+    )
+
+    x_train = [row.features for row in train_rows]
+    y_train = [row.label for row in train_rows]
+    x_val = [row.features for row in val_rows]
+
+    model = LogisticRegression(max_iter=1000, random_state=0)
+    model.fit(x_train, y_train)
+
+    val_probabilities = [float(p) for p in model.predict_proba(x_val)[:, 1]]
+    evaluation = _classification_metrics(rows=val_rows, probabilities=val_probabilities)
+
+    logreg_path.parent.mkdir(parents=True, exist_ok=True)
+    with logreg_path.open("wb") as f:
+        pickle.dump(model, f)
+
+    strategies = sorted({row.strategy for row in rows})
+    prompt_versions = sorted({row.prompt_template_version for row in rows})
+    metrics = {
+        "schema_version": SCHEMA_VERSION,
+        "feature_version": FEATURE_VERSION,
+        "model_type": "logreg",
+        "input_dim": len(FEATURE_NAMES),
+        "train_example_count": len(splits["train_example_ids"]),
+        "val_example_count": len(splits["val_example_ids"]),
+        "train_row_count": len(train_rows),
+        "val_row_count": len(val_rows),
+        "train_label_balance": _label_balance(train_rows),
+        "val_label_balance": _label_balance(val_rows),
+        "train_chunk_count_distribution": _chunk_count_distribution(train_rows),
+        "val_chunk_count_distribution": _chunk_count_distribution(val_rows),
+        "precision": evaluation["precision"],
+        "recall": evaluation["recall"],
+        "f1": evaluation["f1"],
+        "roc_auc": evaluation["roc_auc"],
+        "confusion_matrix": evaluation["confusion_matrix"],
+        "false_positives": evaluation["false_positives"],
+        "false_negatives": evaluation["false_negatives"],
+    }
+    write_metrics(metrics, output_path=metrics_path)
+
+    evictor_meta = {
+        "schema_version": SCHEMA_VERSION,
+        "feature_version": FEATURE_VERSION,
+        "model_type": "logreg",
+        "input_dim": len(FEATURE_NAMES),
+        "feature_order": list(FEATURE_NAMES),
+        "normalization_constants": {
+            "decode_recency_denom": DECODE_RECENCY_DENOM,
+            "chunk_length_denom": CHUNK_LENGTH_DENOM,
+        },
+        "strategies": strategies,
+        "prompt_template_version": prompt_versions[0] if len(prompt_versions) == 1 else prompt_versions,
+        "trace_model_name": run_config.get("model_name"),
+        "tokenizer_name": run_config.get("tokenizer_name"),
+    }
+    write_evictor_meta(evictor_meta, output_path=evictor_meta_path)
+    logger.info(
+        "Logistic regression baseline: F1=%.3f  AUC=%.3f  (val rows=%d)",
+        metrics["f1"],
+        metrics["roc_auc"] or 0.0,
+        len(val_rows),
+    )
+    return metrics
+
+
 def _require_tokenizer_name(args: argparse.Namespace) -> str:
     if args.tokenizer_name is not None:
         return args.tokenizer_name
@@ -778,7 +873,6 @@ def run_label_stage(args: argparse.Namespace) -> None:
         run_config_path=args.run_config_path,
     )
 
-# NOTE Run this on cloudlab
 def run_train_stage(args: argparse.Namespace) -> None:
     """Train and export the evictor MLP.
 
@@ -801,19 +895,30 @@ def run_train_stage(args: argparse.Namespace) -> None:
         - `offline/output/evictor.pt`
         - `offline/output/evictor_meta.json`
     """
-    train_evictor(
-        labels_path=args.labels_path,
-        run_config_path=args.run_config_path,
-        splits_path=args.splits_path,
-        metrics_path=args.metrics_path,
-        evictor_path=args.evictor_path,
-        evictor_meta_path=args.evictor_meta_path,
-        failures_path=args.failures_path,
-        learning_rate=args.learning_rate,
-        batch_size=args.batch_size,
-        max_epochs=args.max_epochs,
-        patience=args.patience,
-    )
+    if args.model_type == "logreg":
+        train_logreg_baseline(
+            labels_path=args.labels_path,
+            run_config_path=args.run_config_path,
+            splits_path=args.splits_path,
+            metrics_path=args.metrics_path,
+            logreg_path=args.logreg_path,
+            evictor_meta_path=args.evictor_meta_path,
+            failures_path=args.failures_path,
+        )
+    else:
+        train_evictor(
+            labels_path=args.labels_path,
+            run_config_path=args.run_config_path,
+            splits_path=args.splits_path,
+            metrics_path=args.metrics_path,
+            evictor_path=args.evictor_path,
+            evictor_meta_path=args.evictor_meta_path,
+            failures_path=args.failures_path,
+            learning_rate=args.learning_rate,
+            batch_size=args.batch_size,
+            max_epochs=args.max_epochs,
+            patience=args.patience,
+        )
 
 
 def parse_args() -> argparse.Namespace:
@@ -909,6 +1014,13 @@ def parse_args() -> argparse.Namespace:
         default=5,
         help="Early-stopping patience on validation loss.",
     )
+    parser.add_argument(
+        "--model-type",
+        choices=("mlp", "logreg"),
+        default="logreg",
+        help="Model type to train: logreg (baseline) or mlp.",
+    )
+    parser.add_argument("--logreg-path", type=Path, default=LOGREG_PATH)
     parser.add_argument("--examples-path", type=Path, default=EXAMPLES_PATH)
     parser.add_argument("--chunked-examples-path", type=Path, default=CHUNKED_EXAMPLES_PATH)
     parser.add_argument("--traces-path", type=Path, default=TRACES_PATH)

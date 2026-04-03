@@ -28,7 +28,7 @@ source "${VENV_DIR}/bin/activate"
 echo "=== Installing dependencies ==="
 pip install --quiet --upgrade pip
 pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
-pip install --quiet transformers sentence-transformers numpy
+pip install --quiet transformers sentence-transformers numpy scikit-learn
 
 # ── stage 1: chunker smoke (paragraph) ───────────────────────────────────────
 echo ""
@@ -58,15 +58,16 @@ python -m offline.train_evictor all \
     --model-name gpt2 \
     --embed-model sentence-transformers/all-MiniLM-L6-v2 \
     --strategy retrieval \
+    --model-type logreg \
     2>&1 | tee "${OUTPUT_DIR}/train_evictor.log"
 
 # ── results ───────────────────────────────────────────────────────────────────
 echo ""
 echo "=== Done ==="
 echo "--- Artifacts ---"
-ls -lh offline/output/evictor.pt offline/output/evictor_meta.json offline/output/metrics.json 2>/dev/null || true
+ls -lh offline/output/logreg_evictor.pkl offline/output/evictor_meta.json offline/output/metrics.json 2>/dev/null || true
 echo ""
-echo "--- Metrics ---"
+echo "--- Baseline metrics ---"
 cat offline/output/metrics.json 2>/dev/null || true
 echo ""
 echo "Logs saved to: ${OUTPUT_DIR}"

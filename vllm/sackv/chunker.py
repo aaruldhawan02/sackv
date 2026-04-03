@@ -164,42 +164,86 @@ class SemanticChunker:
 
     # ── Private: shared post-processing ─────────────────────────────────────
 
+    def _intra_chunk_diversity(self, chunk_text: str) -> float:
+        """Mean pairwise cosine distance between sentence embeddings within a chunk.
+
+        Splits on '. ' to get sentences. Returns 0.0 if fewer than 2 sentences.
+        Result is in [0, 1]: 0 = all sentences identical, 1 = maximally diverse.
+        """
+        sentences = [s.strip() for s in chunk_text.split(". ") if s.strip()]
+        if len(sentences) < 2:
+            return 0.0
+        embeddings = self.embedder.encode(sentences)
+        norms = np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-8
+        normed = embeddings / norms
+        sim_matrix = normed @ normed.T
+        n = len(sentences)
+        total_dist = sum(
+            1.0 - float(sim_matrix[i, j])
+            for i in range(n)
+            for j in range(i + 1, n)
+        )
+        num_pairs = n * (n - 1) / 2
+        return float(np.clip(total_dist / num_pairs, 0.0, 1.0))
+
     def _build_chunk_map(
         self,
         spans: List[Tuple[int, int, str]],
         tokens: List[int],
         query_embedding: np.ndarray,
     ) -> ChunkMap:
-        """Convert raw spans to a ChunkMap with block alignment and retrieval scores.
+        """Convert raw spans to a ChunkMap with block alignment, retrieval scores,
+        and intra/inter chunk diversity signals.
 
         For each span (token_start, token_end_real, doc_id):
         - token_end is rounded UP to the nearest block_size multiple
         - retrieval_score = cosine_sim(embed(chunk_text), query_embedding), clipped to [0, 1]
+        - intra_chunk_diversity = mean pairwise cosine distance between sentences in the chunk
+        - inter_chunk_diversity = 1 - max cosine similarity to any other chunk
         - blocks starts empty; P4's Block Manager populates it during prefill
         """
         total_tokens = len(tokens)
-        chunk_map: ChunkMap = {}
 
+        # ── Pass 1: compute per-chunk text, embeddings, and intra diversity ──
+        chunk_data = []
+        chunk_embeddings = []
         for chunk_id, (token_start, token_end_real, doc_id) in enumerate(spans, start=1):
             assert token_end_real <= total_tokens, (
                 f"span {chunk_id}: token_end_real={token_end_real} exceeds total_tokens={total_tokens}"
             )
-
-            # Block-align: round token_end_real UP to the nearest block boundary
             token_end = math.ceil(token_end_real / self.block_size) * self.block_size
-
-            # Embed chunk text for retrieval_score
             chunk_tokens = tokens[token_start:token_end_real]
             chunk_text = self.tokenizer.decode(chunk_tokens, skip_special_tokens=True)
             chunk_embedding = self.embedder.encode(chunk_text)
 
-            # Cosine similarity, clipped to [0, 1] (cosine can be negative)
-            denom = (
-                np.linalg.norm(chunk_embedding) * np.linalg.norm(query_embedding) + 1e-8
-            )
-            similarity = float(np.dot(chunk_embedding, query_embedding) / denom)
-            retrieval_score = max(0.0, min(1.0, similarity))
+            denom = np.linalg.norm(chunk_embedding) * np.linalg.norm(query_embedding) + 1e-8
+            retrieval_score = float(np.clip(np.dot(chunk_embedding, query_embedding) / denom, 0.0, 1.0))
+            intra_diversity = self._intra_chunk_diversity(chunk_text)
 
+            chunk_data.append((chunk_id, token_start, token_end, token_end_real, doc_id,
+                                retrieval_score, intra_diversity))
+            chunk_embeddings.append(chunk_embedding)
+
+        # ── Pass 2: compute inter diversity using all chunk embeddings ────────
+        n = len(chunk_embeddings)
+        if n > 1:
+            emb_matrix = np.array(chunk_embeddings)
+            norms = np.linalg.norm(emb_matrix, axis=1, keepdims=True) + 1e-8
+            normed = emb_matrix / norms
+            sim_matrix = normed @ normed.T
+            inter_diversities = [
+                float(np.clip(1.0 - max(
+                    float(sim_matrix[i, j]) for j in range(n) if j != i
+                ), 0.0, 1.0))
+                for i in range(n)
+            ]
+        else:
+            inter_diversities = [0.0]
+
+        # ── Pass 3: build ChunkMap ─────────────────────────────────────────────
+        chunk_map: ChunkMap = {}
+        for (chunk_id, token_start, token_end, token_end_real, doc_id,
+             retrieval_score, intra_diversity), inter_diversity in zip(chunk_data, inter_diversities):
             chunk_map[chunk_id] = ChunkMeta(
                 chunk_id=chunk_id,
                 token_start=token_start,
@@ -211,7 +255,9 @@ class SemanticChunker:
                 decode_recency=0,
                 chunk_length=token_end_real - token_start,
                 position_in_ctx=token_start / total_tokens if total_tokens > 0 else 0.0,
-                blocks=[],  # P4 Block Manager fills this in during prefill
+                intra_chunk_diversity=intra_diversity,
+                inter_chunk_diversity=inter_diversity,
+                blocks=[],
             )
 
         return chunk_map

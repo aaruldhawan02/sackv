@@ -1703,17 +1703,19 @@ class ChunkMeta:
     recent_attention and decode_recency are updated by P2 each decode step.
     retrieval_score is static after ingestion — never updated.
     """
-    chunk_id:         int
-    token_start:      int
-    token_end:        int
-    token_end_real:   int
-    doc_id:           str
-    retrieval_score:  float
-    recent_attention: float
-    decode_recency:   int
-    chunk_length:     int
-    position_in_ctx:  float
-    blocks:           List[int] = field(default_factory=list)
+    chunk_id:              int
+    token_start:           int
+    token_end:             int
+    token_end_real:        int
+    doc_id:                str
+    retrieval_score:       float
+    recent_attention:      float
+    decode_recency:        int
+    chunk_length:          int
+    position_in_ctx:       float
+    intra_chunk_diversity: float = 0.0
+    inter_chunk_diversity: float = 0.0
+    blocks:                List[int] = field(default_factory=list)
 
 
 # chunk_id → ChunkMeta. One ChunkMap per active request.

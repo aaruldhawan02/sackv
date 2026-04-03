@@ -11,6 +11,8 @@ class _OfflineFeatureSource:
         self.decode_recency = int(row.raw_features["decode_recency"])
         self.chunk_length = int(row.raw_features["chunk_length"])
         self.position_in_ctx = float(row.raw_features["position_in_ctx"])
+        self.intra_chunk_diversity = float(row.raw_features.get("intra_chunk_diversity", 0.0))
+        self.inter_chunk_diversity = float(row.raw_features.get("inter_chunk_diversity", 0.0))
 
 
 class _RuntimeFeatureSource:
@@ -20,6 +22,8 @@ class _RuntimeFeatureSource:
         self.decode_recency = 32
         self.chunk_length = 64
         self.position_in_ctx = 0.5
+        self.intra_chunk_diversity = 0.3
+        self.inter_chunk_diversity = 0.6
 
 
 class FeatureUtilsTest(unittest.TestCase):
@@ -36,6 +40,8 @@ class FeatureUtilsTest(unittest.TestCase):
                 "decode_recency": float(runtime_source.decode_recency),
                 "chunk_length": float(runtime_source.chunk_length),
                 "position_in_ctx": runtime_source.position_in_ctx,
+                "intra_chunk_diversity": runtime_source.intra_chunk_diversity,
+                "inter_chunk_diversity": runtime_source.inter_chunk_diversity,
             },
         )
 
@@ -48,6 +54,8 @@ class FeatureUtilsTest(unittest.TestCase):
             "decode_recency_norm",
             "chunk_length_norm",
             "position_in_ctx",
+            "intra_chunk_diversity",
+            "inter_chunk_diversity",
         ])
         self.assertEqual(runtime_vector, offline_vector)
 
