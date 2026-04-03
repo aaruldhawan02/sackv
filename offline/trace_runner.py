@@ -361,6 +361,15 @@ class TransformersTraceRunner:
 
         import torch
 
+        max_ctx = getattr(self.model.config, "max_position_embeddings", 1024)
+        max_input_len = max_ctx - self.max_new_tokens
+        if len(input_ids) > max_input_len:
+            logger.warning(
+                "Input length %d exceeds model max (%d); truncating to last %d tokens.",
+                len(input_ids), max_ctx, max_input_len,
+            )
+            input_ids = input_ids[-max_input_len:]
+
         generated_ids: list[int] = []
         per_step_token_attentions: list[np.ndarray] = []
         current_input_ids = torch.tensor([list(input_ids)], dtype=torch.long, device=self.device)
