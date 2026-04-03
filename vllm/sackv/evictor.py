@@ -17,12 +17,9 @@ import os
 
 import torch
 
+from vllm.sackv.features import build_feature_vector
 from vllm.sackv.mlp_model import SACKVMlpModel
 from vllm.v1.core.kv_cache_utils import ChunkMap, ChunkMeta
-
-# Normalization denominators (must match P3's offline training pipeline)
-_DECODE_RECENCY_DENOM: float = 512.0
-_CHUNK_LENGTH_DENOM: float = 512.0
 
 
 class SemanticEvictor:
@@ -55,19 +52,10 @@ class SemanticEvictor:
     def _features(self, meta: ChunkMeta) -> torch.Tensor:
         """Build the normalized 5-element feature vector for one chunk.
 
-        All values are in [0, 1] — must match the normalization used in P3's
-        offline training (offline/train_evictor.py).
+        Uses the shared contract from `vllm.sackv.features` so runtime scoring
+        stays in lockstep with the offline training pipeline.
         """
-        return torch.tensor(
-            [
-                meta.retrieval_score,                                    # [0,1] from cosine sim
-                meta.recent_attention,                                   # [0,1] from EMA
-                min(meta.decode_recency / _DECODE_RECENCY_DENOM, 1.0),  # clamped at 512 steps
-                meta.chunk_length / _CHUNK_LENGTH_DENOM,                # normalized by 512 tokens
-                meta.position_in_ctx,                                    # [0,1] from token_start
-            ],
-            dtype=torch.float32,
-        )
+        return torch.tensor(build_feature_vector(meta), dtype=torch.float32)
 
     # ── Public API ────────────────────────────────────────────────────────────
 

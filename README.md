@@ -145,6 +145,61 @@ The script prints a `ChunkMap` table and runs all validation assertions. It exit
 
 ---
 
+## Offline Pipeline
+
+The offline supervision/training pipeline now lives under `offline/`. The chunking step is implemented in [offline/chunk_pipeline.py](offline/chunk_pipeline.py), and it reuses the shared runtime chunker in `vllm/sackv/chunker.py` rather than maintaining a separate chunking implementation.
+
+### Full Training Export
+
+Run this to produce:
+
+- `offline/output/examples.jsonl`
+- `offline/output/chunked_examples.jsonl`
+- `offline/output/traces.jsonl`
+- `offline/output/labels.jsonl`
+- `offline/output/evictor.pt`
+- `offline/output/evictor_meta.json`
+
+```bash
+python -m offline.train_evictor all \
+  --musique-path offline/data/musique_s.json \
+  --sample-size 10 \
+  --tokenizer-name distilgpt2 \
+  --model-name distilgpt2 \
+  --embed-model sentence-transformers/all-MiniLM-L6-v2 \
+  --strategy retrieval
+```
+
+Notes:
+
+- `wikimqa.json` is optional for the command above. If it exists under `offline/data/`, it will be picked up automatically by the dataset stage.
+- The training stage requires at least 2 distinct `example_id` values because the split is done at the example level.
+- `offline/output/*.jsonl` files checked into the working tree are placeholders created during implementation and tests. They stay effectively empty until you run the real pipeline command above with local data/models.
+
+### One-Example Smoke Validation
+
+This is the lightweight local smoke test for the offline pipeline contracts. It uses deterministic stubs and validates dataset prep, chunk offsets, trace generation, label completeness, and `evictor.pt` export/load.
+
+```bash
+.venv/bin/python -m unittest tests.sackv.test_offline_pipeline -v
+```
+
+### Ten-Example End-to-End Smoke Run
+
+This is the smallest practical real-data run that exercises the full export path:
+
+```bash
+python -m offline.train_evictor all \
+  --musique-path offline/data/musique_s.json \
+  --sample-size 10 \
+  --tokenizer-name distilgpt2 \
+  --model-name distilgpt2 \
+  --embed-model sentence-transformers/all-MiniLM-L6-v2 \
+  --strategy retrieval
+```
+
+---
+
 ## Integration Guide for Teammates
 
 ### P2 — Attention Aggregator
@@ -519,5 +574,4 @@ offline/
   smoke_chunker.py            # Manual smoke test on CacheBlend data         [P1]
   data/                       # (gitignored) local dataset files
 ```
-
 
