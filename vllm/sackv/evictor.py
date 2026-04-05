@@ -1,114 +1,149 @@
-"""SACKV SemanticEvictor — loads frozen MLP and scores chunks for eviction.
+"""SACKV SemanticEvictor — loads a utility config and scores chunks for eviction.
 
 Loaded once at vLLM server startup via --sackv-evictor-path.
-Called each decode step by KVCacheManager.sackv_maybe_evict() after P2's
-AttentionAggregator has updated recent_attention and decode_recency on every
-ChunkMeta in the request's ChunkMap.
-
-Execution order within each decode step (strictly enforced in decode loop):
-    1. Attention forward pass
-    2. AttentionAggregator.update()  [P2 — updates recent_attention, decode_recency]
-    3. KVCacheManager.sackv_maybe_evict()  [P4 — reads those fields, may evict]
+The required artifact is `utility_config.json` produced by the offline
+replay/select pipeline.
 """
 
 from __future__ import annotations
 
+import json
+import logging
 import os
+from dataclasses import dataclass
+from typing import Any
 
-import torch
-
-from vllm.sackv.features import build_feature_vector
-from vllm.sackv.mlp_model import SACKVMlpModel
+from vllm.sackv.features import (
+    FEATURE_NAMES,
+    compute_utility_score,
+)
 from vllm.v1.core.kv_cache_utils import ChunkMap, ChunkMeta
+
+logger = logging.getLogger(__name__)
+
+
+@dataclass
+class _RuntimeUtilityConfig:
+    alpha: float
+    beta: float
+    gamma: float
+    delta: float
+    eta: float
+    theta: float
+    budget_threshold: float
+    strategy: str
+    feature_order: list[str]
+    feature_version: str
+    schema_version: str
+    prompt_template_version: str
+    attention_reduction_rule: str
+    attention_epsilon: float
+    max_new_tokens: int
+    selection_source: str
 
 
 class SemanticEvictor:
-    """Scores active chunks by P(needed=1) using a frozen MLP.
-
-    Higher score = more important to keep. Lowest-scored chunks are evicted
-    first when KV cache budget is exceeded.
-
-    Args:
-        evictor_path: Absolute path to evictor.pt produced by P3's
-                      offline/train_evictor.py. File is validated at init;
-                      a FileNotFoundError is raised immediately if missing
-                      (mirrors the --sackv-evictor-path validation in arg_utils).
-    """
+    """Scores active chunks by utility and returns the lowest-utility chunks first."""
 
     def __init__(self, evictor_path: str) -> None:
         if not os.path.isfile(evictor_path):
             raise FileNotFoundError(
-                f"SACKV evictor weights not found: {evictor_path!r}. "
-                "Run the offline training pipeline (P3) to produce evictor.pt, "
-                "or check --sackv-evictor-path."
+                f"SACKV evictor artifact not found: {evictor_path!r}. "
+                "Run the offline replay/select pipeline to produce utility_config.json."
             )
-        self._model = SACKVMlpModel()
-        state = torch.load(evictor_path, map_location="cpu", weights_only=True)
-        self._model.load_state_dict(state)
-        self._model.eval()
+        if not evictor_path.endswith(".json"):
+            raise ValueError(
+                "SACKV evictor artifact must be a utility_config.json file produced "
+                "by the offline replay/select pipeline."
+            )
+        self._utility_config = self._load_utility_config(evictor_path)
+        logger.info(
+            "Loaded SACKV utility config: strategy=%s budget_threshold=%.3f selection=%s",
+            self._utility_config.strategy,
+            self._utility_config.budget_threshold,
+            self._utility_config.selection_source,
+        )
 
-    # ── Internal ─────────────────────────────────────────────────────────────
-
-    def _features(self, meta: ChunkMeta) -> torch.Tensor:
-        """Build the normalized 5-element feature vector for one chunk.
-
-        Uses the shared contract from `vllm.sackv.features` so runtime scoring
-        stays in lockstep with the offline training pipeline.
-        """
-        return torch.tensor(build_feature_vector(meta), dtype=torch.float32)
-
-    # ── Public API ────────────────────────────────────────────────────────────
+    def _load_utility_config(self, evictor_path: str) -> _RuntimeUtilityConfig:
+        with open(evictor_path) as f:
+            payload = json.load(f)
+        required_keys = {
+            "alpha",
+            "beta",
+            "gamma",
+            "delta",
+            "eta",
+            "theta",
+            "budget_threshold",
+            "strategy",
+            "feature_order",
+            "feature_version",
+            "schema_version",
+            "prompt_template_version",
+            "attention_reduction_rule",
+            "attention_epsilon",
+            "max_new_tokens",
+            "selection_source",
+        }
+        missing = sorted(required_keys - set(payload))
+        if missing:
+            raise ValueError(
+                f"SACKV utility config is missing required keys: {missing}."
+            )
+        if list(payload["feature_order"]) != list(FEATURE_NAMES):
+            raise ValueError(
+                "SACKV utility config feature_order does not match the shared runtime feature contract."
+            )
+        return _RuntimeUtilityConfig(
+            alpha=float(payload["alpha"]),
+            beta=float(payload["beta"]),
+            gamma=float(payload["gamma"]),
+            delta=float(payload["delta"]),
+            eta=float(payload["eta"]),
+            theta=float(payload["theta"]),
+            budget_threshold=float(payload["budget_threshold"]),
+            strategy=str(payload["strategy"]),
+            feature_order=list(payload["feature_order"]),
+            feature_version=str(payload["feature_version"]),
+            schema_version=str(payload["schema_version"]),
+            prompt_template_version=str(payload["prompt_template_version"]),
+            attention_reduction_rule=str(payload["attention_reduction_rule"]),
+            attention_epsilon=float(payload["attention_epsilon"]),
+            max_new_tokens=int(payload["max_new_tokens"]),
+            selection_source=str(payload["selection_source"]),
+        )
 
     def score_all(self, chunk_map: ChunkMap) -> dict[int, float]:
-        """Score every chunk in one batched forward pass.
-
-        Args:
-            chunk_map: Active chunks for one request.
-
-        Returns:
-            {chunk_id: P(needed=1)}.  Higher = more important to keep.
-            Empty dict if chunk_map is empty.
-        """
         if not chunk_map:
             return {}
 
-        chunk_ids = list(chunk_map.keys())
-        batch = torch.stack([self._features(chunk_map[cid]) for cid in chunk_ids])
-
-        with torch.no_grad():
-            scores = self._model(batch).squeeze(1)  # (N,)
-
-        return {cid: float(s) for cid, s in zip(chunk_ids, scores)}
+        return {
+            chunk_id: float(compute_utility_score(meta, self._utility_config))
+            for chunk_id, meta in chunk_map.items()
+        }
 
     def select_candidates(
-        self, chunk_map: ChunkMap, eviction_target: int
+        self,
+        chunk_map: ChunkMap,
+        eviction_target: int,
     ) -> list[int]:
-        """Return chunk_ids to evict, ordered lowest-utility first.
-
-        Selects the fewest lowest-utility chunks whose combined block count
-        meets eviction_target. The last selected chunk may push past the
-        target — chunks are atomic and are never partially evicted.
-
-        Args:
-            chunk_map: Active chunks for one request.
-            eviction_target: Minimum number of KV blocks to free.
-
-        Returns:
-            Ordered list of chunk_ids to evict (lowest utility first).
-            Empty list if eviction_target <= 0 or chunk_map is empty.
-        """
         if not chunk_map or eviction_target <= 0:
             return []
 
         scores = self.score_all(chunk_map)
-        ranked = sorted(scores, key=lambda cid: scores[cid])  # ascending = evict first
-
+        ranked = sorted(scores, key=lambda chunk_id: scores[chunk_id])
         to_evict: list[int] = []
         freed = 0
-        for cid in ranked:
+        for chunk_id in ranked:
             if freed >= eviction_target:
                 break
-            to_evict.append(cid)
-            freed += len(chunk_map[cid].blocks)
+            to_evict.append(chunk_id)
+            freed += len(chunk_map[chunk_id].blocks)
 
+        logger.debug(
+            "SACKV eviction scores=%s selected=%s target_blocks=%d",
+            scores,
+            to_evict,
+            eviction_target,
+        )
         return to_evict

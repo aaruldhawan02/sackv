@@ -149,16 +149,17 @@ The script prints a `ChunkMap` table and runs all validation assertions. It exit
 
 The offline supervision/training pipeline now lives under `offline/`. The chunking step is implemented in [offline/chunk_pipeline.py](offline/chunk_pipeline.py), and it reuses the shared runtime chunker in `vllm/sackv/chunker.py` rather than maintaining a separate chunking implementation.
 
-### Full Training Export
+### Full Offline Export
 
 Run this to produce:
 
 - `offline/output/examples.jsonl`
 - `offline/output/chunked_examples.jsonl`
 - `offline/output/traces.jsonl`
-- `offline/output/labels.jsonl`
-- `offline/output/evictor.pt`
-- `offline/output/evictor_meta.json`
+- `offline/output/replay_eval.jsonl`
+- `offline/output/replay_stats.json`
+- `offline/output/utility_config.json`
+- `offline/output/final_config_summary.json`
 
 ```bash
 python -m offline.train_evictor all \
@@ -173,12 +174,11 @@ python -m offline.train_evictor all \
 Notes:
 
 - `wikimqa.json` is optional for the command above. If it exists under `offline/data/`, it will be picked up automatically by the dataset stage.
-- The training stage requires at least 2 distinct `example_id` values because the split is done at the example level.
 - `offline/output/*.jsonl` files checked into the working tree are placeholders created during implementation and tests. They stay effectively empty until you run the real pipeline command above with local data/models.
 
 ### One-Example Smoke Validation
 
-This is the lightweight local smoke test for the offline pipeline contracts. It uses deterministic stubs and validates dataset prep, chunk offsets, trace generation, label completeness, and `evictor.pt` export/load.
+This is the lightweight local smoke test for the offline pipeline contracts. It uses deterministic stubs and validates dataset prep, chunk offsets, trace generation, replay evaluation, and `utility_config.json` export/load.
 
 ```bash
 .venv/bin/python -m unittest tests.sackv.test_offline_pipeline -v
@@ -186,7 +186,7 @@ This is the lightweight local smoke test for the offline pipeline contracts. It 
 
 ### Ten-Example End-to-End Smoke Run
 
-This is the smallest practical real-data run that exercises the full export path:
+This is the smallest practical real-data run that exercises the full replay/select export path:
 
 ```bash
 python -m offline.train_evictor all \
@@ -236,7 +236,7 @@ P4 ships three things teammates need to interact with: `sackv_tag_blocks` (call 
 python -m vllm.entrypoints.openai.api_server \
     --model meta-llama/Meta-Llama-3-8B \
     --sackv-enabled \
-    --sackv-evictor-path /path/to/evictor.pt \
+    --sackv-evictor-path /path/to/utility_config.json \
     --sackv-chunk-strategy paragraph \
     --sackv-budget-threshold 0.80 \
     --sackv-eviction-target 0.60
@@ -249,9 +249,9 @@ If `--sackv-evictor-path` is missing or the file does not exist, startup fails i
 ```python
 from vllm.sackv.evictor import SemanticEvictor
 
-evictor = SemanticEvictor(evictor_path="/path/to/evictor.pt")
+evictor = SemanticEvictor(evictor_path="/path/to/utility_config.json")
 # Raises FileNotFoundError immediately if the file is missing.
-# After this, evictor._model is frozen and in eval mode.
+# After this, evictor is ready to score chunks with the selected utility formula.
 ```
 
 #### Step 3 — Tag blocks after prefill (once per request)
@@ -301,7 +301,6 @@ freed = kv_cache_manager.sackv_maybe_evict(
 
 ```python
 from vllm.sackv.evictor import SemanticEvictor
-from vllm.sackv.mlp_model import SACKVMlpModel          # P3 uses this for training
 from vllm.v1.core.kv_cache_manager import KVCacheManager
 ```
 
@@ -326,17 +325,7 @@ The other thing to be aware of: after `sackv_maybe_evict` returns, some chunk_id
 
 ### P3 — What You Need From P4
 
-P4 owns `vllm/sackv/mlp_model.py` and laid down the `SACKVMlpModel` architecture. **You must train this exact class** — do not define your own MLP. P4 loads `SACKVMlpModel` at inference time to reconstruct the model from your saved weights. If the architectures don't match, `load_state_dict` will throw a shape mismatch error.
-
-```python
-from vllm.sackv.mlp_model import SACKVMlpModel
-
-model = SACKVMlpModel()
-# ... train with binary cross-entropy ...
-torch.save(model.state_dict(), "evictor.pt")
-```
-
-You also need to match P4's **exact feature normalization** — the same values P4 uses at inference time (in `evictor.py`). If you normalize differently during training, the MLP will score correctly on your training distribution but produce garbage at inference:
+P4 now consumes `utility_config.json` selected by the offline replay pipeline. P3's job is to produce replay statistics and select coefficients that match P4's **exact feature normalization** and utility formula at runtime. If the feature order or normalization drifts, replay selection and runtime scoring will disagree:
 
 | Feature | How P4 normalizes at inference | You must do the same in training |
 |---|---|---|
@@ -362,7 +351,7 @@ The chunker's `embedder` property handles lazy loading — no other changes need
 
 ### P5 — What You Need From P4
 
-P5 needs P4's CLI flags to run any SACKV evaluation, and needs P3's `evictor.pt` to exist first. You cannot run ablations without both.
+P5 needs P4's CLI flags to run any SACKV evaluation, and needs P3's `utility_config.json` to exist first. You cannot run ablations without both.
 
 **Launching the server for evaluation:**
 
@@ -371,7 +360,7 @@ P5 needs P4's CLI flags to run any SACKV evaluation, and needs P3's `evictor.pt`
 python -m vllm.entrypoints.openai.api_server \
     --model meta-llama/Meta-Llama-3-8B \
     --sackv-enabled \
-    --sackv-evictor-path /path/to/evictor.pt \
+    --sackv-evictor-path /path/to/utility_config.json \
     --sackv-chunk-strategy paragraph \
     --sackv-budget-threshold 0.80 \
     --sackv-eviction-target 0.60
@@ -400,7 +389,7 @@ python -m vllm.entrypoints.openai.api_server \
 ```python
 from vllm.sackv.evictor import SemanticEvictor
 
-evictor = SemanticEvictor("/path/to/evictor.pt")
+evictor = SemanticEvictor("/path/to/utility_config.json")
 scores = evictor.score_all(chunk_map)  # {chunk_id: float}
 ```
 
@@ -410,31 +399,7 @@ scores = evictor.score_all(chunk_map)  # {chunk_id: float}
 
 ## What Was Implemented (P4 — Evictor + Block Manager)
 
-P4 owns the runtime eviction logic: scoring chunks with a frozen MLP, atomically freeing their KV blocks, tagging blocks after prefill, and the CLI flags that wire everything together.
-
-### MLP Model Template — `vllm/sackv/mlp_model.py`
-
-Defines `SACKVMlpModel` — the architecture P3 trains and P4 loads at inference time. **P3 owns this file and trains it; P4 must not change the architecture without coordinating with P3**, as any change invalidates the saved weights.
-
-```
-Input(5) → Linear(5→64) → ReLU → Linear(64→64) → ReLU → Linear(64→32) → ReLU → Linear(32→1) → Sigmoid
-```
-
-~4,500 parameters. Output is `P(needed=1)` — used directly as the utility score for chunk ranking.
-
-**P3 saves weights with:**
-```python
-torch.save(model.state_dict(), "evictor.pt")
-```
-
-**P4 loads with:**
-```python
-model = SACKVMlpModel()
-model.load_state_dict(torch.load("evictor.pt", weights_only=True))
-model.eval()
-```
-
----
+P4 owns the runtime eviction logic: scoring chunks with the replay-selected utility formula, atomically freeing their KV blocks, tagging blocks after prefill, and the CLI flags that wire everything together.
 
 ### SemanticEvictor — `vllm/sackv/evictor.py`
 
@@ -444,8 +409,8 @@ Loaded once at server startup via `--sackv-evictor-path`. Called each decode ste
 
 | Method | Description |
 |---|---|
-| `__init__(evictor_path)` | Loads and validates `evictor.pt`. Raises `FileNotFoundError` immediately if missing. |
-| `score_all(chunk_map)` | One batched forward pass → `{chunk_id: P(needed=1)}`. Higher = keep. |
+| `__init__(evictor_path)` | Loads and validates `utility_config.json`. Raises `FileNotFoundError` immediately if missing. |
+| `score_all(chunk_map)` | Computes the shared utility formula for each chunk. Higher = keep. |
 | `select_candidates(chunk_map, eviction_target)` | Returns chunk_ids sorted ascending by utility. Selects fewest chunks to free `eviction_target` blocks. Chunks are atomic — never partially evicted. |
 
 **Feature vector (all normalized to [0, 1]):**
@@ -457,6 +422,8 @@ Loaded once at server startup via `--sackv-evictor-path`. Called each decode ste
 | 2 | `decode_recency_norm` | P2 aggregator — `min(steps / 512, 1.0)` |
 | 3 | `chunk_length_norm` | P1 chunker — `chunk_length / 512` |
 | 4 | `position_in_ctx` | P1 chunker — `token_start / total_tokens` |
+| 5 | `intra_chunk_diversity` | P1 chunker — semantic spread inside the chunk |
+| 6 | `inter_chunk_diversity` | P1 chunker — distinctness from neighboring chunks |
 
 ---
 
@@ -516,7 +483,7 @@ Eviction logic:
 | `--sackv-eviction-target` | float | `0.60` | Per-request target fraction after eviction |
 | `--sackv-chunk-strategy` | str | `paragraph` | `paragraph` / `retrieval-unit` / `fixed` |
 | `--sackv-chunk-size` | int | `256` | Token window for fixed-size strategy only |
-| `--sackv-evictor-path` | str | `None` | Path to `evictor.pt` — required if `--sackv-enabled` |
+| `--sackv-evictor-path` | str | `None` | Path to `utility_config.json` — required if `--sackv-enabled` |
 | `--sackv-ema-lambda` | float | `0.9` | EMA decay factor for `recent_attention` |
 
 Startup validation in `__post_init__` raises `ValueError` immediately if `--sackv-enabled` is set but `--sackv-evictor-path` is missing or the file does not exist.
@@ -558,8 +525,7 @@ vllm/
   sackv/
     __init__.py
     chunker.py                # SemanticChunker — all 3 strategies           [P1]
-    mlp_model.py              # SACKVMlpModel architecture template           [P3 owns / P4 uses]
-    evictor.py                # SemanticEvictor — loads MLP, scores chunks   [P4]
+    evictor.py                # SemanticEvictor — loads utility config        [P4]
   engine/
     arg_utils.py              # + 7 --sackv-* CLI flags + startup validation [P4]
 
@@ -574,4 +540,3 @@ offline/
   smoke_chunker.py            # Manual smoke test on CacheBlend data         [P1]
   data/                       # (gitignored) local dataset files
 ```
-

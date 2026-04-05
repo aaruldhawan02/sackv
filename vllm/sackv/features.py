@@ -10,9 +10,10 @@ builder can accept both runtime request objects and offline artifact rows.
 
 from __future__ import annotations
 
-from typing import Final, Protocol
+from typing import Final, Protocol, Sequence
 
 FEATURE_VERSION: Final[str] = "sackv-features/v2"
+UTILITY_FORMULA_VERSION: Final[str] = "sackv-utility/v1"
 FEATURE_NAMES: Final[tuple[str, ...]] = (
     "retrieval_score",
     "recent_attention",
@@ -24,6 +25,14 @@ FEATURE_NAMES: Final[tuple[str, ...]] = (
 )
 DECODE_RECENCY_DENOM: Final[float] = 512.0
 CHUNK_LENGTH_DENOM: Final[float] = 512.0
+UTILITY_COEFFICIENT_NAMES: Final[tuple[str, ...]] = (
+    "alpha",
+    "beta",
+    "gamma",
+    "delta",
+    "eta",
+    "theta",
+)
 
 
 class FeatureSource(Protocol):
@@ -36,6 +45,15 @@ class FeatureSource(Protocol):
     position_in_ctx: float
     intra_chunk_diversity: float
     inter_chunk_diversity: float
+
+
+class UtilityConfigLike(Protocol):
+    alpha: float
+    beta: float
+    gamma: float
+    delta: float
+    eta: float
+    theta: float
 
 
 def build_feature_vector(
@@ -66,3 +84,34 @@ def build_feature_vector(
         float(source.inter_chunk_diversity),
     )
 
+
+def compute_utility_score(
+    source: FeatureSource,
+    config: UtilityConfigLike,
+) -> float:
+    """Compute the parameterized utility score from the canonical feature source."""
+    return compute_utility_score_from_vector(build_feature_vector(source), config)
+
+
+def compute_utility_score_from_vector(
+    features: Sequence[float],
+    config: UtilityConfigLike,
+) -> float:
+    """Compute the parameterized utility score from the canonical feature vector."""
+    (
+        retrieval_score,
+        recent_attention,
+        decode_recency_norm,
+        chunk_length_norm,
+        _position_in_ctx,
+        intra_chunk_diversity,
+        inter_chunk_diversity,
+    ) = [float(value) for value in features]
+    return (
+        float(config.alpha) * retrieval_score
+        + float(config.beta) * recent_attention
+        + float(config.gamma) * (1.0 - decode_recency_norm)
+        - float(config.delta) * chunk_length_norm
+        + float(config.eta) * intra_chunk_diversity
+        + float(config.theta) * inter_chunk_diversity
+    )

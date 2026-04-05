@@ -27,6 +27,7 @@ from offline.constants import (
     SCHEMA_VERSION,
     TRACE_DEBUG_PATH,
     TRACES_PATH,
+    UTILITY_FORMULA_VERSION,
 )
 from offline.schemas import ChunkTraceSummary, ChunkedExample, OfflineChunkRecord, TraceBundle
 
@@ -507,6 +508,7 @@ def update_run_config_for_trace_extraction(
         {
             "schema_version": SCHEMA_VERSION,
             "prompt_template_version": PROMPT_TEMPLATE_VERSION,
+            "utility_formula_version": UTILITY_FORMULA_VERSION,
             "model_name": runner.model_name,
             "tokenizer_name": runner.tokenizer_name,
             "device": runner.device,
