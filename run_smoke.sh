@@ -18,6 +18,7 @@
 #   STRATEGY=retrieval
 #   MAX_NEW_TOKENS=8
 #   DEVICE=cuda
+#   FORCE_CPU=1
 #   SKIP_INSTALL=1
 set -euo pipefail
 
@@ -37,6 +38,7 @@ EMBED_MODEL="${EMBED_MODEL:-sentence-transformers/all-MiniLM-L6-v2}"
 STRATEGY="${STRATEGY:-retrieval}"
 MAX_NEW_TOKENS="${MAX_NEW_TOKENS:-8}"
 DEVICE="${DEVICE:-}"
+FORCE_CPU="${FORCE_CPU:-0}"
 SEED="${SEED:-0}"
 TOP_K="${TOP_K:-3}"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
@@ -65,6 +67,7 @@ Current configuration:
   STRATEGY=${STRATEGY}
   MAX_NEW_TOKENS=${MAX_NEW_TOKENS}
   DEVICE=${DEVICE:-auto}
+  FORCE_CPU=${FORCE_CPU}
   TOP_K=${TOP_K}
 EOF
 }
@@ -120,6 +123,12 @@ build_common_args() {
 
 cd "${CODE_DIR}"
 
+if [ "${FORCE_CPU}" = "1" ]; then
+    DEVICE="cpu"
+    export CUDA_VISIBLE_DEVICES=""
+    echo "=== FORCE_CPU=1: disabling GPU visibility and forcing DEVICE=cpu ==="
+fi
+
 echo "=== Node: $(hostname) ==="
 echo "=== $(date) ==="
 echo "=== Python: $(python3 --version 2>&1) ==="
@@ -136,7 +145,12 @@ source "${VENV_DIR}/bin/activate"
 if [ "${SKIP_INSTALL}" != "1" ]; then
     echo "=== Installing runtime dependencies ==="
     pip install --quiet --upgrade pip
-    pip install --quiet torch transformers sentence-transformers numpy scikit-learn
+    if [ "${FORCE_CPU}" = "1" ]; then
+        pip install --quiet torch --index-url https://download.pytorch.org/whl/cpu
+    else
+        pip install --quiet torch
+    fi
+    pip install --quiet transformers sentence-transformers numpy scikit-learn
 else
     echo "=== Skipping dependency installation (SKIP_INSTALL=1) ==="
 fi
