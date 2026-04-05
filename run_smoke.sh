@@ -20,6 +20,7 @@
 #   DEVICE=cuda
 #   FORCE_CPU=1
 #   SKIP_INSTALL=1
+#   INSTALL_EDITABLE=1
 set -euo pipefail
 
 STAGE="${1:-all}"
@@ -42,6 +43,7 @@ FORCE_CPU="${FORCE_CPU:-0}"
 SEED="${SEED:-0}"
 TOP_K="${TOP_K:-3}"
 SKIP_INSTALL="${SKIP_INSTALL:-0}"
+INSTALL_EDITABLE="${INSTALL_EDITABLE:-1}"
 
 RUN_CONFIG="${CODE_DIR}/offline/output/run_config.json"
 EXAMPLES_PATH="${CODE_DIR}/offline/output/examples.jsonl"
@@ -68,6 +70,7 @@ Current configuration:
   MAX_NEW_TOKENS=${MAX_NEW_TOKENS}
   DEVICE=${DEVICE:-auto}
   FORCE_CPU=${FORCE_CPU}
+  INSTALL_EDITABLE=${INSTALL_EDITABLE}
   TOP_K=${TOP_K}
 EOF
 }
@@ -151,6 +154,10 @@ if [ "${SKIP_INSTALL}" != "1" ]; then
         pip install --quiet torch
     fi
     pip install --quiet transformers sentence-transformers numpy scikit-learn
+    if [ "${INSTALL_EDITABLE}" = "1" ]; then
+        echo "=== Installing project dependencies (editable, precompiled vLLM path) ==="
+        VLLM_USE_PRECOMPILED=1 pip install --quiet -e "${CODE_DIR}"
+    fi
 else
     echo "=== Skipping dependency installation (SKIP_INSTALL=1) ==="
 fi
