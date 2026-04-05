@@ -4,13 +4,15 @@ Labels each chunk as important (1) if its mean attention over decode steps
 exceeds the 75th percentile of attention across all chunks in that example.
 
 Trains sklearn LogisticRegression on the 7 SACKV features and reports:
-- Learned coefficients (feature importance)
+- Learned coefficients in standardized space (directly comparable across features)
 - 5-fold cross-validated AUC, precision, recall, F1
-- Saves model coefficients to offline/output/logreg_coefficients.json
+- Comparison plot: all features vs without recent_attention
+- Saves results to offline/output/logreg_coefficients.json
 
 Usage:
     python -m offline.analysis.train_logreg
     python -m offline.analysis.train_logreg --traces offline/output/traces.jsonl --chunked offline/output/chunked_examples.jsonl
+    python -m offline.analysis.train_logreg --strategy-label fixed --traces offline/output_fixed/traces.jsonl --chunked offline/output_fixed/chunked_examples.jsonl
 """
 
 from __future__ import annotations
@@ -21,38 +23,33 @@ from pathlib import Path
 
 import numpy as np
 
+FEATURE_NAMES = [
+    "retrieval_score",
+    "recent_attention",
+    "decode_recency_norm",
+    "chunk_length_norm",
+    "position_in_ctx",
+    "intra_chunk_diversity",
+    "inter_chunk_diversity",
+]
+DECODE_RECENCY_DENOM = 512.0
+CHUNK_LENGTH_DENOM = 512.0
 
-def load_dataset(traces_path: Path, chunked_path: Path) -> tuple[np.ndarray, np.ndarray, list[str]]:
+
+def load_dataset(traces_path: Path, chunked_path: Path) -> tuple[np.ndarray, np.ndarray]:
     """Build feature matrix X and label vector y from traces + chunked examples.
 
     Returns:
         X: (n_chunks, 7) feature matrix
         y: (n_chunks,) binary labels — 1 if attention > 75th percentile in example
-        feature_names: list of 7 feature names
     """
-    # Load chunked examples keyed by (example_id, strategy)
     chunk_meta: dict[tuple[str, str], dict[int, dict]] = {}
     for line in chunked_path.read_text().splitlines():
         if not line.strip():
             continue
         row = json.loads(line)
         key = (row["example_id"], row["strategy"])
-        chunk_meta[key] = {
-            int(cid): meta
-            for cid, meta in row["runtime_chunk_map"].items()
-        }
-
-    feature_names = [
-        "retrieval_score",
-        "recent_attention",
-        "decode_recency_norm",
-        "chunk_length_norm",
-        "position_in_ctx",
-        "intra_chunk_diversity",
-        "inter_chunk_diversity",
-    ]
-    DECODE_RECENCY_DENOM = 512.0
-    CHUNK_LENGTH_DENOM = 512.0
+        chunk_meta[key] = {int(cid): meta for cid, meta in row["runtime_chunk_map"].items()}
 
     rows_X: list[list[float]] = []
     rows_y: list[int] = []
@@ -64,78 +61,45 @@ def load_dataset(traces_path: Path, chunked_path: Path) -> tuple[np.ndarray, np.
         key = (trace["example_id"], trace["strategy"])
         meta_map = chunk_meta.get(key, {})
         summaries = trace["chunk_summaries"]
-
         if not summaries:
             continue
 
-        # Compute 75th percentile attention threshold for this example
         attentions = [float(s["mean_attention_over_steps"]) for s in summaries]
         threshold = float(np.percentile(attentions, 75))
 
         for s in summaries:
             cid = int(s["chunk_id"])
             meta = meta_map.get(cid, {})
-
-            retrieval_score = float(s["retrieval_score"])
-            recent_attention = float(s["recent_attention_final"])
-            decode_recency_norm = min(float(s["decode_recency_final"]) / DECODE_RECENCY_DENOM, 1.0)
-            chunk_length_norm = float(meta.get("chunk_length", 0)) / CHUNK_LENGTH_DENOM
-            position_in_ctx = float(meta.get("position_in_ctx", 0.0))
-            intra_div = float(meta.get("intra_chunk_diversity", 0.0))
-            inter_div = float(meta.get("inter_chunk_diversity", 0.0))
-
             rows_X.append([
-                retrieval_score,
-                recent_attention,
-                decode_recency_norm,
-                chunk_length_norm,
-                position_in_ctx,
-                intra_div,
-                inter_div,
+                float(s["retrieval_score"]),
+                float(s["recent_attention_final"]),
+                min(float(s["decode_recency_final"]) / DECODE_RECENCY_DENOM, 1.0),
+                float(meta.get("chunk_length", 0)) / CHUNK_LENGTH_DENOM,
+                float(meta.get("position_in_ctx", 0.0)),
+                float(meta.get("intra_chunk_diversity", 0.0)),
+                float(meta.get("inter_chunk_diversity", 0.0)),
             ])
             rows_y.append(1 if float(s["mean_attention_over_steps"]) >= threshold else 0)
 
-    X = np.array(rows_X, dtype=np.float32)
-    y = np.array(rows_y, dtype=np.int32)
-    return X, y, feature_names
+    return np.array(rows_X, dtype=np.float32), np.array(rows_y, dtype=np.int32)
 
 
-def main() -> None:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--traces", default="offline/output/traces.jsonl")
-    parser.add_argument("--chunked", default="offline/output/chunked_examples.jsonl")
-    parser.add_argument("--out-dir", default="offline/output")
-    parser.add_argument("--C", type=float, default=1.0, help="Logistic regression regularization (inverse strength).")
-    parser.add_argument("--drop-attention", action="store_true", help="Exclude recent_attention from features (tests non-tautological signal).")
-    args = parser.parse_args()
+def run_logreg(
+    X: np.ndarray,
+    y: np.ndarray,
+    feature_names: list[str],
+    C: float = 1.0,
+) -> dict:
+    """Fit logistic regression with 5-fold CV. Returns results dict."""
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.metrics import make_scorer, roc_auc_score
+    from sklearn.model_selection import StratifiedKFold, cross_validate
+    from sklearn.pipeline import Pipeline
+    from sklearn.preprocessing import StandardScaler
 
-    try:
-        from sklearn.linear_model import LogisticRegression
-        from sklearn.model_selection import StratifiedKFold, cross_validate
-        from sklearn.preprocessing import StandardScaler
-        from sklearn.pipeline import Pipeline
-        from sklearn.metrics import make_scorer, roc_auc_score
-    except ImportError:
-        raise SystemExit("scikit-learn not installed. Run: pip install scikit-learn")
-
-    try:
-        import matplotlib.pyplot as plt
-    except ImportError:
-        plt = None
-
-    print("Loading dataset...")
-    X, y, feature_names = load_dataset(Path(args.traces), Path(args.chunked))
-    if args.drop_attention:
-        drop_idx = feature_names.index("recent_attention")
-        X = np.delete(X, drop_idx, axis=1)
-        feature_names = [f for f in feature_names if f != "recent_attention"]
-        print("  Dropped: recent_attention")
-    print(f"  {X.shape[0]} chunks, {y.mean()*100:.1f}% labeled important")
-
-    # 5-fold cross-validated evaluation
     pipeline = Pipeline([
         ("scaler", StandardScaler()),
-        ("logreg", LogisticRegression(C=args.C, max_iter=1000, random_state=42)),
+        ("logreg", LogisticRegression(C=C, max_iter=1000, random_state=42)),
     ])
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     scoring = {
@@ -144,64 +108,124 @@ def main() -> None:
         "precision": "precision",
         "recall": "recall",
     }
-    print("Running 5-fold cross-validation...")
-    results = cross_validate(pipeline, X, y, cv=cv, scoring=scoring, return_train_score=False)
-
-    print("\n=== Cross-validation results ===")
-    for metric in ("auc", "f1", "precision", "recall"):
-        scores = results[f"test_{metric}"]
-        print(f"  {metric:12s}: {scores.mean():.4f} ± {scores.std():.4f}")
-
-    # Fit on full dataset to extract coefficients
+    cv_results = cross_validate(pipeline, X, y, cv=cv, scoring=scoring)
     pipeline.fit(X, y)
-    scaler = pipeline.named_steps["scaler"]
-    logreg = pipeline.named_steps["logreg"]
-    # Coefficients in original (unscaled) space for interpretability
-    coeff_scaled = logreg.coef_[0]
-    coeff_original = coeff_scaled / scaler.scale_
 
-    print("\n=== Feature coefficients (original scale) ===")
-    print(f"  Intercept: {logreg.intercept_[0]:.4f}")
-    pairs = sorted(zip(feature_names, coeff_original), key=lambda x: abs(x[1]), reverse=True)
-    for name, coef in pairs:
-        direction = "+" if coef > 0 else "-"
-        print(f"  {name:30s}: {coef:+.4f}  ({direction}important)")
+    # Standardized coefficients: change in log-odds per 1 std increase in feature.
+    # These are directly comparable across features without rescaling artifacts.
+    coeff_std = pipeline.named_steps["logreg"].coef_[0]
 
-    # Save coefficients
-    out_dir = Path(args.out_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    coeff_path = out_dir / "logreg_coefficients.json"
-    coeff_path.write_text(json.dumps({
+    return {
         "feature_names": feature_names,
-        "coefficients": {name: float(coef) for name, coef in zip(feature_names, coeff_original)},
-        "intercept": float(logreg.intercept_[0]),
-        "cv_auc_mean": float(results["test_auc"].mean()),
-        "cv_auc_std": float(results["test_auc"].std()),
-        "cv_f1_mean": float(results["test_f1"].mean()),
-        "label_strategy": "attention_75th_percentile",
+        "coeff_std": coeff_std,
+        "intercept": float(pipeline.named_steps["logreg"].intercept_[0]),
+        "cv_auc": cv_results["test_auc"],
+        "cv_f1": cv_results["test_f1"],
+        "cv_precision": cv_results["test_precision"],
+        "cv_recall": cv_results["test_recall"],
         "n_chunks": int(X.shape[0]),
         "positive_rate": float(y.mean()),
-    }, indent=2) + "\n")
-    print(f"\nCoefficients saved to {coeff_path}")
+    }
 
-    # Plot coefficient bar chart
-    if plt is not None:
+
+def print_results(results: dict, label: str = "") -> None:
+    header = f"=== {label} ===" if label else "=== Results ==="
+    print(f"\n{header}")
+    print(f"  Chunks: {results['n_chunks']}, positive rate: {results['positive_rate']*100:.1f}%")
+    for metric in ("auc", "f1", "precision", "recall"):
+        scores = results[f"cv_{metric}"]
+        print(f"  {metric:12s}: {scores.mean():.4f} ± {scores.std():.4f}")
+    print("\n  Standardized coefficients (per 1 std increase):")
+    pairs = sorted(
+        zip(results["feature_names"], results["coeff_std"]),
+        key=lambda x: abs(x[1]),
+        reverse=True,
+    )
+    for name, coef in pairs:
+        bar = "+" * int(abs(coef) * 5) if coef > 0 else "-" * int(abs(coef) * 5)
+        print(f"  {name:30s}: {coef:+.4f}  {bar}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--traces", default="offline/output/traces.jsonl")
+    parser.add_argument("--chunked", default="offline/output/chunked_examples.jsonl")
+    parser.add_argument("--out-dir", default="offline/output")
+    parser.add_argument("--strategy-label", default="retrieval", help="Label for plot titles and output filenames.")
+    parser.add_argument("--C", type=float, default=1.0)
+    args = parser.parse_args()
+
+    try:
+        import matplotlib.pyplot as plt
+    except ImportError:
+        plt = None
+
+    print("Loading dataset...")
+    X, y = load_dataset(Path(args.traces), Path(args.chunked))
+    print(f"  {X.shape[0]} chunks, {y.mean()*100:.1f}% labeled important")
+
+    # Run 1: all 7 features
+    print("Running CV (all features)...")
+    results_full = run_logreg(X, y, FEATURE_NAMES, C=args.C)
+    print_results(results_full, f"{args.strategy_label} — all features")
+
+    # Run 2: drop recent_attention
+    print("\nRunning CV (no attention)...")
+    drop_idx = FEATURE_NAMES.index("recent_attention")
+    X_no_attn = np.delete(X, drop_idx, axis=1)
+    feat_no_attn = [f for f in FEATURE_NAMES if f != "recent_attention"]
+    results_no_attn = run_logreg(X_no_attn, y, feat_no_attn, C=args.C)
+    print_results(results_no_attn, f"{args.strategy_label} — no attention")
+
+    # Save JSON
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / f"logreg_{args.strategy_label}.json"
+    out_path.write_text(json.dumps({
+        "strategy": args.strategy_label,
+        "full": {
+            "feature_names": results_full["feature_names"],
+            "coefficients_std": {n: float(c) for n, c in zip(results_full["feature_names"], results_full["coeff_std"])},
+            "cv_auc_mean": float(results_full["cv_auc"].mean()),
+            "cv_auc_std": float(results_full["cv_auc"].std()),
+            "cv_f1_mean": float(results_full["cv_f1"].mean()),
+        },
+        "no_attention": {
+            "feature_names": results_no_attn["feature_names"],
+            "coefficients_std": {n: float(c) for n, c in zip(results_no_attn["feature_names"], results_no_attn["coeff_std"])},
+            "cv_auc_mean": float(results_no_attn["cv_auc"].mean()),
+            "cv_auc_std": float(results_no_attn["cv_auc"].std()),
+            "cv_f1_mean": float(results_no_attn["cv_f1"].mean()),
+        },
+        "label_strategy": "attention_75th_percentile",
+        "n_chunks": results_full["n_chunks"],
+    }, indent=2) + "\n")
+    print(f"\nResults saved to {out_path}")
+
+    if plt is None:
+        return
+
+    # Plot: side-by-side coefficient comparison (all features vs no attention)
+    fig, axes = plt.subplots(1, 2, figsize=(14, 5))
+
+    for ax, results, title in [
+        (axes[0], results_full, f"All 7 Features\nAUC={results_full['cv_auc'].mean():.3f}±{results_full['cv_auc'].std():.3f}"),
+        (axes[1], results_no_attn, f"Without recent_attention\nAUC={results_no_attn['cv_auc'].mean():.3f}±{results_no_attn['cv_auc'].std():.3f}"),
+    ]:
+        pairs = sorted(zip(results["feature_names"], results["coeff_std"]), key=lambda x: x[1])
         names, coefs = zip(*pairs)
         colors = ["#2196F3" if c > 0 else "#F44336" for c in coefs]
-        fig, ax = plt.subplots(figsize=(10, 5))
-        bars = ax.barh(names, coefs, color=colors, edgecolor="white")
+        ax.barh(names, coefs, color=colors, edgecolor="white")
         ax.axvline(0, color="black", linewidth=0.8)
-        ax.set_xlabel("Coefficient (original scale)")
-        ax.set_title(
-            f"Logistic Regression Feature Coefficients\n"
-            f"(5-fold CV AUC={results['test_auc'].mean():.3f}±{results['test_auc'].std():.3f}, "
-            f"label=attention>75th percentile)"
-        )
-        fig.tight_layout()
-        plot_path = out_dir / "logreg_coefficients.png"
-        fig.savefig(plot_path, dpi=150)
-        print(f"Plot saved to {plot_path}")
-        plt.close(fig)
+        ax.set_xlabel("Standardized Coefficient\n(log-odds per 1 std increase)")
+        ax.set_title(title)
+
+    fig.suptitle(f"SACKV Logistic Regression — {args.strategy_label} chunking\n(label = attention > 75th percentile)", y=1.02)
+    fig.tight_layout()
+    plot_path = out_dir / f"logreg_{args.strategy_label}.png"
+    fig.savefig(plot_path, dpi=150, bbox_inches="tight")
+    print(f"Plot saved to {plot_path}")
+    plt.close(fig)
 
 
 if __name__ == "__main__":
