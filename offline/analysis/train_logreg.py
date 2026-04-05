@@ -106,6 +106,7 @@ def main() -> None:
     parser.add_argument("--chunked", default="offline/output/chunked_examples.jsonl")
     parser.add_argument("--out-dir", default="offline/output")
     parser.add_argument("--C", type=float, default=1.0, help="Logistic regression regularization (inverse strength).")
+    parser.add_argument("--drop-attention", action="store_true", help="Exclude recent_attention from features (tests non-tautological signal).")
     args = parser.parse_args()
 
     try:
@@ -124,6 +125,11 @@ def main() -> None:
 
     print("Loading dataset...")
     X, y, feature_names = load_dataset(Path(args.traces), Path(args.chunked))
+    if args.drop_attention:
+        drop_idx = feature_names.index("recent_attention")
+        X = np.delete(X, drop_idx, axis=1)
+        feature_names = [f for f in feature_names if f != "recent_attention"]
+        print("  Dropped: recent_attention")
     print(f"  {X.shape[0]} chunks, {y.mean()*100:.1f}% labeled important")
 
     # 5-fold cross-validated evaluation
