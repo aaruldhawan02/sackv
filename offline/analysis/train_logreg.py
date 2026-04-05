@@ -133,7 +133,7 @@ def main() -> None:
     ])
     cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
     scoring = {
-        "auc": make_scorer(roc_auc_score, needs_proba=True),
+        "auc": make_scorer(roc_auc_score, response_method="predict_proba"),
         "f1": "f1",
         "precision": "precision",
         "recall": "recall",
