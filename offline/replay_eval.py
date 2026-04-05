@@ -119,14 +119,21 @@ def _feature_map_from_chunk(
     runtime_meta: Any,
     trace_summary: Any,
 ) -> dict[str, float]:
+    # runtime_meta is a plain dict when loaded from JSONL (ChunkMeta was serialized via asdict)
+    if isinstance(runtime_meta, dict):
+        def _get(key: str, default: float = 0.0) -> float:
+            return float(runtime_meta.get(key, default))
+    else:
+        def _get(key: str, default: float = 0.0) -> float:
+            return float(getattr(runtime_meta, key, default))
     return {
         "retrieval_score": float(trace_summary.retrieval_score),
         "recent_attention": float(trace_summary.recent_attention_final),
         "decode_recency": float(trace_summary.decode_recency_final),
-        "chunk_length": float(getattr(runtime_meta, "chunk_length", 0)),
-        "position_in_ctx": float(getattr(runtime_meta, "position_in_ctx", 0.0)),
-        "intra_chunk_diversity": float(getattr(runtime_meta, "intra_chunk_diversity", 0.0)),
-        "inter_chunk_diversity": float(getattr(runtime_meta, "inter_chunk_diversity", 0.0)),
+        "chunk_length": _get("chunk_length", 0.0),
+        "position_in_ctx": _get("position_in_ctx", 0.0),
+        "intra_chunk_diversity": _get("intra_chunk_diversity", 0.0),
+        "inter_chunk_diversity": _get("inter_chunk_diversity", 0.0),
     }
 
 
