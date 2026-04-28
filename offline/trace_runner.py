@@ -361,9 +361,12 @@ class TransformersTraceRunner:
 
         import torch
 
+        max_len = getattr(self.model.config, "max_position_embeddings", 1024)
+        input_ids = list(input_ids)[:max_len]
+
         generated_ids: list[int] = []
         per_step_token_attentions: list[np.ndarray] = []
-        current_input_ids = torch.tensor([list(input_ids)], dtype=torch.long, device=self.device)
+        current_input_ids = torch.tensor([input_ids], dtype=torch.long, device=self.device)
         past_key_values = None
         eos_token_id = getattr(self.tokenizer, "eos_token_id", None)
 
