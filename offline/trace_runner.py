@@ -362,7 +362,7 @@ class TransformersTraceRunner:
         import torch
 
         max_len = getattr(self.model.config, "max_position_embeddings", 1024)
-        input_ids = list(input_ids)[:max_len]
+        input_ids = list(input_ids)[: max_len - self.max_new_tokens]
 
         generated_ids: list[int] = []
         per_step_token_attentions: list[np.ndarray] = []
