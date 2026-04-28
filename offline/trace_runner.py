@@ -328,11 +328,20 @@ class TransformersTraceRunner:
 
             self._tokenizer = AutoTokenizer.from_pretrained(self.tokenizer_name)
         if self._model is None:
+            import gc
+
+            import torch
             from transformers import AutoModelForCausalLM
+
+            # Free any GPU memory held by the chunking stage (MiniLM etc.)
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
 
             self._model = AutoModelForCausalLM.from_pretrained(
                 self.model_name,
                 attn_implementation="eager",
+                torch_dtype=torch.float16,  # halves memory vs float32 default
             )
             if hasattr(self._model, "to"):
                 self._model = self._model.to(self.device)
