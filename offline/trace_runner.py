@@ -341,7 +341,7 @@ class TransformersTraceRunner:
             self._model = AutoModelForCausalLM.from_pretrained(
                 self.model_name,
                 attn_implementation="eager",
-                torch_dtype=torch.float16,  # halves memory vs float32 default
+                dtype=torch.float16,  # halves memory vs float32 default
             )
             if hasattr(self._model, "to"):
                 self._model = self._model.to(self.device)
@@ -380,13 +380,17 @@ class TransformersTraceRunner:
         eos_token_id = getattr(self.tokenizer, "eos_token_id", None)
 
         for _step in range(self.max_new_tokens):
+            is_prefill = past_key_values is None
             model_outputs = self.model(
                 input_ids=current_input_ids,
                 past_key_values=past_key_values,
                 use_cache=True,
-                output_attentions=capture_attentions,
+                # Skip attention capture on prefill: the (seq×seq) matrix is
+                # ~5-6 GB for long contexts. Decode-step attention is tiny
+                # (1×seq per step) and is what we actually need.
+                output_attentions=capture_attentions and not is_prefill,
             )
-            if capture_attentions:
+            if capture_attentions and not is_prefill:
                 attention_vector = reduce_last_token_attention(model_outputs.attentions)
                 per_step_token_attentions.append(attention_vector)
 
