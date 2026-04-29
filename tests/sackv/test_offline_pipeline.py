@@ -6,14 +6,12 @@ from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
-import torch
 
 from offline.chunk_pipeline import prepare_chunked_examples
 from offline.data_utils import prepare_normalized_examples
-from offline.label_chunks import label_traced_chunks
+from offline.replay_eval import run_replay_evaluation, select_final_utility_config
 from offline.trace_runner import TransformersTraceRunner, extract_trace_dataset
-from offline.train_evictor import train_evictor
-from vllm.sackv.mlp_model import SACKVMlpModel
+from vllm.sackv.evictor import SemanticEvictor
 
 
 FIXTURE_PATH = (
@@ -141,14 +139,6 @@ class StubTraceRunner(TransformersTraceRunner):
             "eos_token_id": 2,
         }
 
-
-def _validate_export_with_model(evictor_path: Path) -> None:
-    model = SACKVMlpModel()
-    state = torch.load(evictor_path, map_location="cpu", weights_only=True)
-    model.load_state_dict(state)
-    model.eval()
-
-
 class OfflinePipelineTest(unittest.TestCase):
     def test_end_to_end_offline_pipeline_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -158,17 +148,15 @@ class OfflinePipelineTest(unittest.TestCase):
             examples_path = tmp_path / "examples.jsonl"
             chunked_examples_path = tmp_path / "chunked_examples.jsonl"
             traces_path = tmp_path / "traces.jsonl"
-            labels_path = tmp_path / "labels.jsonl"
-            label_stats_path = tmp_path / "label_stats.json"
-            metrics_path = tmp_path / "metrics.json"
-            splits_path = tmp_path / "splits.json"
-            evictor_path = tmp_path / "evictor.pt"
-            evictor_meta_path = tmp_path / "evictor_meta.json"
+            replay_eval_path = tmp_path / "replay_eval.jsonl"
+            replay_stats_path = tmp_path / "replay_stats.json"
+            utility_config_path = tmp_path / "utility_config.json"
+            final_config_summary_path = tmp_path / "final_config_summary.json"
             failures_path = tmp_path / "failures.jsonl"
             run_config_path = tmp_path / "run_config.json"
             chunk_debug_path = tmp_path / "debug_example" / "chunking.json"
             trace_debug_path = tmp_path / "debug_example" / "trace.json"
-            label_debug_path = tmp_path / "debug_example" / "labeling.json"
+            replay_debug_path = tmp_path / "debug_example" / "replay.json"
 
             musique_path.write_text(FIXTURE_PATH.read_text())
             wikimqa_path.write_text("[]")
@@ -233,44 +221,36 @@ class OfflinePipelineTest(unittest.TestCase):
                 all(bundle.chunk_summaries for bundle in trace_bundles)
             )
 
-            labeled_rows = label_traced_chunks(
+            replay_rows, replay_stats = run_replay_evaluation(
                 examples=examples,
                 chunked_examples=chunked_examples,
                 trace_bundles=trace_bundles,
-                runner=runner,
-                output_path=labels_path,
-                stats_path=label_stats_path,
-                debug_output_path=label_debug_path,
+                replay_eval_path=replay_eval_path,
+                replay_stats_path=replay_stats_path,
+                debug_output_path=replay_debug_path,
                 failures_path=failures_path,
                 run_config_path=run_config_path,
             )
-            self.assertEqual(len(labeled_rows), 2)
-            self.assertTrue(all(row.label_source == "ablation" for row in labeled_rows))
+            self.assertGreater(len(replay_rows), 0)
+            self.assertIn("ranked_configs", replay_stats)
 
-            with patch(
-                "offline.train_evictor.validate_runtime_export",
-                side_effect=_validate_export_with_model,
-            ):
-                metrics = train_evictor(
-                    labels_path=labels_path,
-                    run_config_path=run_config_path,
-                    splits_path=splits_path,
-                    metrics_path=metrics_path,
-                    evictor_path=evictor_path,
-                    evictor_meta_path=evictor_meta_path,
-                    failures_path=failures_path,
-                    batch_size=2,
-                    max_epochs=4,
-                    patience=2,
-                )
+            utility_config, _summary = select_final_utility_config(
+                replay_stats=replay_stats,
+                run_config_path=run_config_path,
+                utility_config_path=utility_config_path,
+                final_config_summary_path=final_config_summary_path,
+            )
+            evictor = SemanticEvictor(str(utility_config_path))
+            self.assertEqual(utility_config.strategy, "retrieval")
+            self.assertIsNotNone(evictor)
 
             self.assertTrue(examples_path.exists())
             self.assertTrue(chunked_examples_path.exists())
             self.assertTrue(traces_path.exists())
-            self.assertTrue(labels_path.exists())
-            self.assertTrue(evictor_path.exists())
-            self.assertTrue(evictor_meta_path.exists())
-            self.assertIn("best_val_loss", metrics)
+            self.assertTrue(replay_eval_path.exists())
+            self.assertTrue(replay_stats_path.exists())
+            self.assertTrue(utility_config_path.exists())
+            self.assertTrue(final_config_summary_path.exists())
 
 
 if __name__ == "__main__":

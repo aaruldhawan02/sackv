@@ -673,7 +673,7 @@ class EngineArgs:
             if not self.sackv_evictor_path:
                 raise ValueError(
                     "--sackv-evictor-path is required when --sackv-enabled is set. "
-                    "Run the offline training pipeline (P3) to produce evictor.pt."
+                    "Run the offline replay/select pipeline to produce utility_config.json."
                 )
             import os
             if not os.path.isfile(self.sackv_evictor_path):
@@ -2297,7 +2297,7 @@ class AsyncEngineArgs(EngineArgs):
             type=str,
             default=None,
             help=(
-                "Path to frozen evictor.pt produced by the offline training pipeline. "
+                "Path to utility_config.json produced by the offline replay/select pipeline. "
                 "Required when --sackv-enabled is set."
             ),
         )

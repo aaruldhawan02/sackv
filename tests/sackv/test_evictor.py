@@ -362,7 +362,7 @@ def test_cli_raises_if_sackv_enabled_with_missing_file():
         EngineArgs(
             model="facebook/opt-125m",
             sackv_enabled=True,
-            sackv_evictor_path="/tmp/this_file_does_not_exist_sackv.pt",
+            sackv_evictor_path="/tmp/this_file_does_not_exist_utility_config.json",
         )
 
 
@@ -379,7 +379,7 @@ def test_cli_no_error_when_sackv_enabled_with_valid_file():
     """No error when --sackv-enabled is True and --sackv-evictor-path exists."""
     from vllm.engine.arg_utils import EngineArgs
 
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
         tmp_path = f.name
 
     try:
@@ -398,7 +398,7 @@ def test_cli_invalid_chunk_strategy_raises():
     """ValueError must be raised for an unrecognised --sackv-chunk-strategy."""
     from vllm.engine.arg_utils import EngineArgs
 
-    with tempfile.NamedTemporaryFile(suffix=".pt", delete=False) as f:
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as f:
         tmp_path = f.name
 
     try:

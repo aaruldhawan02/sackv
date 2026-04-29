@@ -8,8 +8,9 @@ from typing import Final
 SCHEMA_VERSION: Final[str] = "sackv-offline/v1"
 # Keep in sync with `vllm.sackv.features.FEATURE_VERSION` without importing
 # the full `vllm` package into lightweight offline metadata modules.
-FEATURE_VERSION: Final[str] = "sackv-features/v1"
+FEATURE_VERSION: Final[str] = "sackv-features/v2"
 PROMPT_TEMPLATE_VERSION: Final[str] = "sackv-prompt/v1"
+UTILITY_FORMULA_VERSION: Final[str] = "sackv-utility/v1"
 DEFAULT_CHUNK_SIZE: Final[int] = 256
 DEFAULT_CHUNK_OVERLAP: Final[int] = 0
 DEFAULT_LABEL_THRESHOLD: Final[float] = 0.20
@@ -18,6 +19,17 @@ DEFAULT_MAX_NEW_TOKENS: Final[int] = 64
 DEFAULT_ATTENTION_EPSILON: Final[float] = 1e-4
 DEFAULT_SAMPLE_SIZE: Final[int] = 5000
 UNKNOWN_SOURCE_SPLIT: Final[str] = "unknown"
+DEFAULT_BUDGET_THRESHOLDS: Final[tuple[float, ...]] = (0.8, 0.7, 0.6)
+DEFAULT_TOP_K_CONFIGS: Final[int] = 3
+DEFAULT_REPLAY_MEMORY_LAMBDA: Final[float] = 0.1
+DEFAULT_GRID_SEARCH_SPACE: Final[dict[str, tuple[float, ...]]] = {
+    "alpha": (0.2, 0.35, 0.5),
+    "beta": (0.2, 0.35, 0.5),
+    "gamma": (0.1, 0.2),
+    "delta": (0.05, 0.1),
+    "eta": (0.0, 0.1),
+    "theta": (0.0, 0.1),
+}
 
 OFFLINE_DATA_DIR: Final[Path] = Path(__file__).resolve().parent / "data"
 OFFLINE_OUTPUT_DIR: Final[Path] = Path(__file__).resolve().parent / "output"
@@ -28,21 +40,20 @@ FAILURES_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "failures.jsonl"
 EXAMPLES_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "examples.jsonl"
 CHUNKED_EXAMPLES_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "chunked_examples.jsonl"
 TRACES_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "traces.jsonl"
-LABELS_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "labels.jsonl"
-LABEL_STATS_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "label_stats.json"
-SPLITS_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "splits.json"
-METRICS_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "metrics.json"
-EVICTOR_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "evictor.pt"
-EVICTOR_META_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "evictor_meta.json"
+REPLAY_EVAL_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "replay_eval.jsonl"
+REPLAY_STATS_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "replay_stats.json"
+VALIDATION_STATS_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "validation_stats.json"
+UTILITY_CONFIG_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "utility_config.json"
+FINAL_CONFIG_SUMMARY_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "final_config_summary.json"
 DEBUG_EXAMPLE_DIR: Final[Path] = OFFLINE_OUTPUT_DIR / "debug_example"
 CHUNKING_DEBUG_PATH: Final[Path] = DEBUG_EXAMPLE_DIR / "chunking.json"
 TRACE_DEBUG_PATH: Final[Path] = DEBUG_EXAMPLE_DIR / "trace.json"
-LABEL_DEBUG_PATH: Final[Path] = DEBUG_EXAMPLE_DIR / "labeling.json"
+REPLAY_DEBUG_PATH: Final[Path] = DEBUG_EXAMPLE_DIR / "replay.json"
 
 RESUMABLE_STAGE_ARTIFACTS: Final[dict[str, str]] = {
     "normalized_examples": "examples.jsonl",
     "chunked_examples": "chunked_examples.jsonl",
     "traces": "traces.jsonl",
-    "labels": "labels.jsonl",
-    "training": "evictor.pt",
+    "replay_evaluation": "replay_eval.jsonl",
+    "coefficient_selection": "utility_config.json",
 }
