@@ -42,3 +42,34 @@ def qa_f1_score(prediction: str, references: list[str]) -> float:
             score = 2.0 * precision * recall / (precision + recall)
         best_score = max(best_score, score)
     return best_score
+
+
+def quality_proxy_from_trace_weights(
+    *,
+    retained_weights: list[float],
+    total_weights: list[float],
+) -> float:
+    """Return the retained importance mass ratio for one replay decision."""
+    total = sum(total_weights)
+    if total <= 0.0:
+        return 1.0
+    return max(0.0, min(1.0, sum(retained_weights) / total))
+
+
+def replay_tradeoff_score(
+    *,
+    quality_proxy_score: float,
+    estimated_memory_saved: float,
+    budget_threshold: float,
+    memory_lambda: float = 0.1,
+) -> float:
+    """Balance retained quality proxy against memory saved under a target budget."""
+    target_saved = max(0.0, 1.0 - float(budget_threshold))
+    under_target_penalty = max(0.0, target_saved - estimated_memory_saved)
+    overshoot_penalty = max(0.0, estimated_memory_saved - target_saved)
+    return (
+        float(quality_proxy_score)
+        + memory_lambda * float(estimated_memory_saved)
+        - 0.5 * under_target_penalty
+        - 0.1 * overshoot_penalty
+    )

@@ -1,7 +1,7 @@
-"""Canonical offline schemas for the SACKV supervision pipeline.
+"""Canonical offline schemas for the SACKV replay-based utility tuning pipeline.
 
 Offline transformation chain:
-    OfflineExample -> ChunkedExample -> TraceBundle -> LabeledChunkRow -> (X, y)
+    OfflineExample -> ChunkedExample -> TraceBundle -> ReplayEvaluationRow -> UtilityConfig
 
 Span conventions:
     - all token spans use half-open intervals [start, end)
@@ -18,14 +18,19 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Any
 
-from offline.constants import FEATURE_VERSION, PROMPT_TEMPLATE_VERSION, SCHEMA_VERSION
+from offline.constants import (
+    FEATURE_VERSION,
+    PROMPT_TEMPLATE_VERSION,
+    SCHEMA_VERSION,
+    UTILITY_FORMULA_VERSION,
+)
 
 OFFLINE_TRANSFORMATION_CHAIN: tuple[str, ...] = (
     "OfflineExample",
     "ChunkedExample",
     "TraceBundle",
-    "LabeledChunkRow",
-    "(X, y)",
+    "ReplayEvaluationRow",
+    "UtilityConfig",
 )
 
 
@@ -134,22 +139,60 @@ class TraceBundle:
 
 
 @dataclass
-class LabeledChunkRow:
-    """Training row for one chunk after labeling."""
+class UtilityConfig:
+    """Parameterized runtime utility formula selected offline."""
+
+    alpha: float
+    beta: float
+    gamma: float
+    delta: float
+    eta: float
+    theta: float
+    budget_threshold: float
+    strategy: str
+    feature_order: list[str] = field(default_factory=list)
+    feature_version: str = FEATURE_VERSION
+    utility_formula_version: str = UTILITY_FORMULA_VERSION
+    schema_version: str = SCHEMA_VERSION
+    prompt_template_version: str = PROMPT_TEMPLATE_VERSION
+    attention_reduction_rule: str = ""
+    attention_epsilon: float = 0.0
+    max_new_tokens: int = 0
+    selection_source: str = "replay"
+
+
+@dataclass
+class ReplayEvaluationRow:
+    """Replay-evaluation row for one example under one utility configuration."""
 
     example_id: str
     dataset: str
     strategy: str
-    chunk_id: int
-    features: list[float] = field(default_factory=list)
-    raw_features: dict[str, float] = field(default_factory=dict)
-    baseline_f1: float = 0.0
-    ablated_f1: float | None = None
-    f1_drop: float | None = None
-    label: int | None = None
-    label_source: str = "skip"
-    skip_reason: str | None = None
-    ablated_output_text: str | None = None
+    utility_config: dict[str, float]
+    chunk_scores: dict[int, float] = field(default_factory=dict)
+    eviction_order: list[int] = field(default_factory=list)
+    chunks_evicted: list[int] = field(default_factory=list)
+    estimated_memory_saved: float = 0.0
+    estimated_chunks_evicted: int = 0
+    replay_score: float = 0.0
+    quality_proxy_score: float | None = None
     feature_version: str = FEATURE_VERSION
+    utility_formula_version: str = UTILITY_FORMULA_VERSION
     prompt_template_version: str = PROMPT_TEMPLATE_VERSION
     schema_version: str = SCHEMA_VERSION
+
+
+@dataclass
+class FinalConfigSummary:
+    """Summary of the final selected utility configuration."""
+
+    strategy: str
+    utility_config: dict[str, Any]
+    replay_score: float | None
+    validation_score: float | None
+    selection_source: str
+    dataset: str
+    notes: str | None = None
+    utility_formula_version: str = UTILITY_FORMULA_VERSION
+    schema_version: str = SCHEMA_VERSION
+

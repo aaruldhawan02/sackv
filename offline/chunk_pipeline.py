@@ -16,12 +16,12 @@ from offline.constants import (
     CHUNKING_DEBUG_PATH,
     DEFAULT_CHUNK_OVERLAP,
     DEFAULT_CHUNK_SIZE,
-    DEFAULT_LABEL_THRESHOLD,
     EXAMPLES_PATH,
     FAILURES_PATH,
     PROMPT_TEMPLATE_VERSION,
     RUN_CONFIG_PATH,
     SCHEMA_VERSION,
+    UTILITY_FORMULA_VERSION,
 )
 from offline.prompt_template import build_offline_prompt
 from offline.schemas import ChunkedExample, ContextDoc, OfflineChunkRecord, OfflineExample
@@ -329,6 +329,7 @@ def update_run_config_for_chunking(
         {
             "schema_version": SCHEMA_VERSION,
             "prompt_template_version": PROMPT_TEMPLATE_VERSION,
+            "utility_formula_version": UTILITY_FORMULA_VERSION,
             "chunking_strategy": strategies,
             "tokenizer_name": tokenizer_name,
             "embedding_model_name": embed_model_name,
@@ -336,7 +337,6 @@ def update_run_config_for_chunking(
             "similarity_metric": SIMILARITY_METRIC,
             "fixed_window_size": fixed_window_size,
             "overlap_size": overlap,
-            "label_threshold": DEFAULT_LABEL_THRESHOLD,
         }
     )
     run_config_path.write_text(json.dumps(config, indent=2, sort_keys=True) + "\n")

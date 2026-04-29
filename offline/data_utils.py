@@ -28,6 +28,7 @@ from offline.constants import (
     PROMPT_TEMPLATE_VERSION,
     RUN_CONFIG_PATH,
     SCHEMA_VERSION,
+    UTILITY_FORMULA_VERSION,
     UNKNOWN_SOURCE_SPLIT,
     WIKIMQA_DATA_PATH,
 )
@@ -383,6 +384,7 @@ def update_run_config(
         {
             "schema_version": SCHEMA_VERSION,
             "prompt_template_version": PROMPT_TEMPLATE_VERSION,
+            "utility_formula_version": UTILITY_FORMULA_VERSION,
             "dataset_names": dataset_names,
             "sample_size": sample_size,
             "seed": seed,
