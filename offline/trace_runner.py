@@ -260,7 +260,7 @@ def _build_trace_bundle(
         chunk_summaries=chunk_summaries,
         baseline_output_text=decode_result["generated_text"],
         baseline_output_token_ids=decode_result["generated_token_ids"],
-        baseline_generation_length=len(decode_result["generated_token_ids"]),
+        baseline_generation_length=len(decode_result["per_step_token_attentions"]),
         baseline_qa_score=None,
         raw_decode_settings={
             "max_new_tokens": runner.max_new_tokens,
