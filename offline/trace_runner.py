@@ -45,6 +45,8 @@ def _to_numpy(value: Any) -> np.ndarray:
         value = value.detach()
     if hasattr(value, "cpu"):
         value = value.cpu()
+    if hasattr(value, "float"):
+        value = value.float()
     if hasattr(value, "numpy"):
         return value.numpy()
     return np.asarray(value)
