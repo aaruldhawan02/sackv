@@ -65,7 +65,9 @@ def load_dataset(traces_path: Path, chunked_path: Path) -> tuple[np.ndarray, np.
             continue
 
         attentions = [float(s["mean_attention_over_steps"]) for s in summaries]
-        threshold = float(np.percentile(attentions, 75))
+        threshold = float(np.nanpercentile(attentions, 75))
+        if np.isnan(threshold):
+            threshold = 0.0
 
         for s in summaries:
             cid = int(s["chunk_id"])
@@ -81,7 +83,10 @@ def load_dataset(traces_path: Path, chunked_path: Path) -> tuple[np.ndarray, np.
             ])
             rows_y.append(1 if float(s["mean_attention_over_steps"]) >= threshold else 0)
 
-    return np.array(rows_X, dtype=np.float32), np.array(rows_y, dtype=np.int32)
+    X = np.array(rows_X, dtype=np.float32)
+    y = np.array(rows_y, dtype=np.int32)
+    X = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
+    return X, y
 
 
 def run_logreg(
