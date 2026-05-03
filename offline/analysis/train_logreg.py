@@ -114,11 +114,14 @@ def run_logreg(
     # Standardized coefficients: change in log-odds per 1 std increase in feature.
     # These are directly comparable across features without rescaling artifacts.
     coeff_std = pipeline.named_steps["logreg"].coef_[0]
+    scaler = pipeline.named_steps["scaler"]
 
     return {
         "feature_names": feature_names,
         "coeff_std": coeff_std,
         "intercept": float(pipeline.named_steps["logreg"].intercept_[0]),
+        "scaler_mean": scaler.mean_.tolist(),
+        "scaler_std": scaler.scale_.tolist(),
         "cv_auc": cv_results["test_auc"],
         "cv_f1": cv_results["test_f1"],
         "cv_precision": cv_results["test_precision"],
@@ -186,6 +189,10 @@ def main() -> None:
         "full": {
             "feature_names": results_full["feature_names"],
             "coefficients_std": {n: float(c) for n, c in zip(results_full["feature_names"], results_full["coeff_std"])},
+            "coeff_std_list": [float(c) for c in results_full["coeff_std"]],
+            "intercept": results_full["intercept"],
+            "scaler_mean": results_full["scaler_mean"],
+            "scaler_std": results_full["scaler_std"],
             "cv_auc_mean": float(results_full["cv_auc"].mean()),
             "cv_auc_std": float(results_full["cv_auc"].std()),
             "cv_f1_mean": float(results_full["cv_f1"].mean()),
@@ -193,6 +200,10 @@ def main() -> None:
         "no_attention": {
             "feature_names": results_no_attn["feature_names"],
             "coefficients_std": {n: float(c) for n, c in zip(results_no_attn["feature_names"], results_no_attn["coeff_std"])},
+            "coeff_std_list": [float(c) for c in results_no_attn["coeff_std"]],
+            "intercept": results_no_attn["intercept"],
+            "scaler_mean": results_no_attn["scaler_mean"],
+            "scaler_std": results_no_attn["scaler_std"],
             "cv_auc_mean": float(results_no_attn["cv_auc"].mean()),
             "cv_auc_std": float(results_no_attn["cv_auc"].std()),
             "cv_f1_mean": float(results_no_attn["cv_f1"].mean()),

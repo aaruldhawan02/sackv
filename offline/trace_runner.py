@@ -420,6 +420,18 @@ class TransformersTraceRunner:
             "eos_token_id": eos_token_id,
         }
 
+    def generate_from_token_ids(self, input_ids: list[int]) -> str:
+        """Generate text from pre-tokenized input ids without trace capture.
+
+        Args:
+            input_ids: Pre-tokenized prompt as a list of ints.
+
+        Returns:
+            Generated text string (decoded, special tokens skipped).
+        """
+        result = self._generate_from_input_ids(input_ids, capture_attentions=False)
+        return result["generated_text"]
+
     def generate_from_prompt(self, prompt: str) -> dict[str, Any]:
         """Generate an answer for an arbitrary prompt without trace capture."""
         input_ids = self.tokenizer.encode(prompt, add_special_tokens=False)

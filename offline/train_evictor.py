@@ -43,6 +43,8 @@ from offline.constants import (
     WIKIMQA_DATA_PATH,
 )
 from offline.data_utils import prepare_normalized_examples
+from offline.eval_eviction import extract_eval_dataset
+from offline.schemas import UtilityConfig
 from offline.replay_eval import (
     _load_trace_bundles_jsonl,
     run_replay_evaluation,
@@ -168,13 +170,51 @@ def run_select_stage(args: argparse.Namespace) -> None:
     )
 
 
+def run_eval_stage(args: argparse.Namespace) -> None:
+    """Run task-level EM/F1 eval over stored traces."""
+    utility_config = None
+    if args.utility_config_path.exists():
+        data = json.loads(args.utility_config_path.read_text())
+        utility_config = UtilityConfig(
+            **{k: v for k, v in data.items() if k in UtilityConfig.__dataclass_fields__}
+        )
+
+    logreg_data = None
+    if args.logreg_path is not None and Path(args.logreg_path).exists():
+        logreg_json = json.loads(Path(args.logreg_path).read_text())
+        logreg_data = logreg_json.get("full")
+
+    model_name = _require_model_name(args)
+    tokenizer_name = _require_tokenizer_name(args)
+
+    runner = TransformersTraceRunner(
+        model_name=model_name,
+        tokenizer_name=tokenizer_name,
+        max_new_tokens=args.max_new_tokens,
+        device=args.device,
+    )
+
+    extract_eval_dataset(
+        examples=_load_examples_jsonl(args.examples_path),
+        chunked_examples=_load_chunked_examples_jsonl(args.chunked_examples_path),
+        trace_bundles=_load_trace_bundles_jsonl(args.traces_path),
+        runner=runner,
+        utility_config=utility_config,
+        logreg_data=logreg_data,
+        run_feature_ablation=args.run_feature_ablation,
+        output_path=args.eval_results_path,
+        failures_path=args.failures_path,
+        run_config_path=args.run_config_path,
+    )
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Run the offline SACKV replay-based utility tuning pipeline."
     )
     parser.add_argument(
         "stage",
-        choices=("prepare-data", "trace", "replay", "select", "all"),
+        choices=("prepare-data", "trace", "replay", "select", "eval", "all"),
         help="Pipeline stage to run.",
     )
     parser.add_argument("--model-name", default=None, help="Trace model name.")
@@ -250,6 +290,24 @@ def parse_args() -> argparse.Namespace:
         default=3,
         help="Number of top replay configs considered for final selection.",
     )
+    parser.add_argument(
+        "--eval-results-path",
+        type=Path,
+        default=Path("offline/output/eval_results.jsonl"),
+        help="Output path for eval results JSONL.",
+    )
+    parser.add_argument(
+        "--logreg-path",
+        type=str,
+        default=None,
+        help="Path to logreg_<strategy>.json for the logreg eviction policy.",
+    )
+    parser.add_argument(
+        "--run-feature-ablation",
+        action="store_true",
+        default=False,
+        help="Also run feature ablation for sackv policy.",
+    )
     return parser.parse_args()
 
 
@@ -265,11 +323,14 @@ def main() -> None:
         run_replay_stage(args)
     elif args.stage == "select":
         run_select_stage(args)
+    elif args.stage == "eval":
+        run_eval_stage(args)
     elif args.stage == "all":
         run_prepare_data_stage(args)
         run_trace_stage(args)
         run_replay_stage(args)
         run_select_stage(args)
+        run_eval_stage(args)
 
 
 if __name__ == "__main__":

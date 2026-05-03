@@ -17,6 +17,14 @@ def normalize_qa_text(text: str) -> str:
     return " ".join(no_articles.split())
 
 
+def exact_match(prediction: str, references: list[str]) -> float:
+    """Return 1.0 if the normalized prediction matches any normalized reference."""
+    if not references or not prediction:
+        return 0.0
+    normalized_prediction = normalize_qa_text(prediction)
+    return float(any(normalize_qa_text(ref) == normalized_prediction for ref in references))
+
+
 def qa_f1_score(prediction: str, references: list[str]) -> float:
     """Return the max token-level F1 against all provided references."""
     normalized_prediction = normalize_qa_text(prediction)

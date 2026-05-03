@@ -183,6 +183,27 @@ class ReplayEvaluationRow:
 
 
 @dataclass
+class EvalResult:
+    """One evaluation result row: one example × one policy × one budget level."""
+
+    example_id: str
+    dataset: str
+    strategy: str
+    policy: str
+    budget_fraction: float
+    evicted_chunk_ids: list[int]
+    n_chunks_total: int
+    n_chunks_evicted: int
+    generated_text: str
+    exact_match: float
+    f1: float
+    baseline_exact_match: float
+    baseline_f1: float
+    feature_subset: str = "all_7"
+    schema_version: str = SCHEMA_VERSION
+
+
+@dataclass
 class FinalConfigSummary:
     """Summary of the final selected utility configuration."""
 

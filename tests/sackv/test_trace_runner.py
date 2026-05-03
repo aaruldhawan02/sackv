@@ -167,6 +167,27 @@ class TraceRunnerTest(unittest.TestCase):
             self.assertEqual(run_config["tokenizer_name"], "stub-tokenizer")
             self.assertEqual(run_config["max_new_tokens"], 64)
 
+    def test_generate_from_token_ids_returns_generated_text(self) -> None:
+        calls = []
+
+        class CapturingRunner(TransformersTraceRunner):
+            def _generate_from_input_ids(self, input_ids, *, capture_attentions):
+                calls.append({"input_ids": input_ids, "capture_attentions": capture_attentions})
+                return {
+                    "generated_token_ids": [42],
+                    "generated_text": "the answer",
+                    "per_step_token_attentions": [],
+                    "eos_token_id": 2,
+                }
+
+        runner = CapturingRunner(model_name="stub", tokenizer_name="stub")
+        result = runner.generate_from_token_ids([1, 2, 3])
+
+        self.assertEqual(result, "the answer")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["input_ids"], [1, 2, 3])
+        self.assertFalse(calls[0]["capture_attentions"])
+
 
 if __name__ == "__main__":
     unittest.main()
