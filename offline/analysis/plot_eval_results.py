@@ -1,14 +1,14 @@
-"""Generate paper figures from eval_results.jsonl.
+"""Generate paper figures from eval_results_rescored.jsonl.
 
 Produces four figures:
-1. Budget vs EM/F1 curves (one plot per chunking strategy, 5 policy lines)
+1. Budget vs substring_match/F1 curves (one plot per chunking strategy, 5 policy lines)
 2. Chunking strategy comparison at 30% budget
-3. Feature ablation bar chart (EM/F1 per subset at 30% budget)
+3. Feature ablation bar chart (substring_match/F1 per subset at 30% budget)
 4. Cross-dataset generalization table printed to stdout
 
 Usage:
     python -m offline.analysis.plot_eval_results
-    python -m offline.analysis.plot_eval_results --results offline/output/eval_results.jsonl --out-dir offline/output/figures
+    python -m offline.analysis.plot_eval_results --results offline/output/eval_results_rescored.jsonl --out-dir offline/output/figures
 """
 
 from __future__ import annotations
@@ -50,7 +50,7 @@ def plot_budget_curves(rows: list[dict], out_dir: Path) -> None:
 
     for strategy in strategies:
         fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-        for ax, metric in zip(axes, ["exact_match", "f1"]):
+        for ax, metric in zip(axes, ["substring_match", "f1"]):
             for policy in policies:
                 ys = [
                     _mean([
@@ -92,7 +92,7 @@ def plot_strategy_comparison(rows: list[dict], out_dir: Path, budget: float = 0.
     policies = ["sackv", "logreg", "recency_only", "random"]
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-    for ax, metric in zip(axes, ["exact_match", "f1"]):
+    for ax, metric in zip(axes, ["substring_match", "f1"]):
         x = np.arange(len(strategies))
         width = 0.2
         for i, policy in enumerate(policies):
@@ -138,7 +138,7 @@ def plot_feature_ablation(rows: list[dict], out_dir: Path, budget: float = 0.3) 
     strategies = sorted({r["strategy"] for r in ablation_rows})
 
     fig, axes = plt.subplots(1, 2, figsize=(12, 5))
-    for ax, metric in zip(axes, ["exact_match", "f1"]):
+    for ax, metric in zip(axes, ["substring_match", "f1"]):
         x = np.arange(len(subsets))
         width = 0.25
         for i, strategy in enumerate(strategies):
@@ -174,20 +174,20 @@ def print_generalization_table(rows: list[dict], budget: float = 0.3) -> None:
     for policy in policies:
         vals = []
         for dataset in datasets:
-            em_vals = [
-                r["exact_match"] for r in rows
+            sm_vals = [
+                r["substring_match"] for r in rows
                 if r["policy"] == policy
                 and r["budget_fraction"] == budget
                 and r["dataset"] == dataset
                 and r["feature_subset"] == "all_7"
             ]
-            vals.append(f"{_mean(em_vals):.3f}" if em_vals else "  N/A ")
+            vals.append(f"{_mean(sm_vals):.3f}" if sm_vals else "  N/A ")
         print(f"{policy:>14}  " + "  ".join(f"{v:>12}" for v in vals))
 
 
 def main() -> None:
     parser = argparse.ArgumentParser()
-    parser.add_argument("--results", default="offline/output/eval_results.jsonl")
+    parser.add_argument("--results", default="offline/output/eval_results_rescored.jsonl")
     parser.add_argument("--out-dir", default="offline/output/figures")
     args = parser.parse_args()
 
