@@ -133,6 +133,17 @@ def run_trace_stage(args: argparse.Namespace) -> None:
         debug_output_path=args.trace_debug_output_path,
         run_config_path=args.run_config_path,
     )
+    # Free the model from GPU before replay (pure-CPU) stage to avoid OOM.
+    import gc
+    runner._model = None
+    runner._tokenizer = None
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def run_replay_stage(args: argparse.Namespace) -> None:
