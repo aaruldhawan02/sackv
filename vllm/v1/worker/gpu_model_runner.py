@@ -195,6 +195,17 @@ from vllm.v1.worker.ubatch_utils import (
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
 from vllm.v1.worker.workspace import lock_workspace
 
+# SACKV optional imports — gracefully disabled if components are missing.
+import os as _os
+try:
+    from vllm.sackv.attention_aggregator import AttentionAggregator as _SackvAggregator
+    from vllm.sackv.chunker import SemanticChunker as _SackvChunker
+    from vllm.sackv.evictor import SemanticEvictor as _SackvEvictor
+    from vllm.v1.core.kv_cache_utils import ChunkMap as _ChunkMap
+    _SACKV_AVAILABLE = True
+except ImportError:
+    _SACKV_AVAILABLE = False
+
 from .utils import (
     AttentionGroup,
     KVBlockZeroer,
@@ -823,6 +834,103 @@ class GPUModelRunner(
         self._mamba_copy_bufs: mamba_utils.MambaCopyBuffers | None = None
         self.layerwise_nvtx_hooks_registered = False
 
+        # SACKV runtime state
+        self._sackv_chunker: "_SackvChunker | None" = None
+        self._sackv_aggregator: "_SackvAggregator | None" = None
+        self._sackv_evictor: "_SackvEvictor | None" = None
+        self._sackv_chunk_maps: "dict[str, _ChunkMap]" = {}
+        self._sackv_init()
+
+    def _sackv_init(self) -> None:
+        """Initialize SACKV if a utility_config.json is present in CWD."""
+        if not _SACKV_AVAILABLE:
+            return
+        config_path = _os.environ.get(
+            "SACKV_EVICTOR_PATH",
+            _os.path.join(_os.getcwd(), "utility_config.json"),
+        )
+        if not _os.path.exists(config_path):
+            return
+        try:
+            from transformers import AutoTokenizer
+            tokenizer = AutoTokenizer.from_pretrained(
+                self.model_config.model, trust_remote_code=True
+            )
+            self._sackv_evictor = _SackvEvictor(config_path)
+            self._sackv_aggregator = _SackvAggregator()
+            self._sackv_chunker = _SackvChunker(
+                tokenizer=tokenizer,
+                strategy="paragraph",
+                block_size=self.cache_config.block_size,
+            )
+            logger.info("SACKV enabled — evictor config: %s", config_path)
+        except Exception as exc:
+            logger.warning("SACKV init failed, running without eviction: %s", exc)
+
+    def _sackv_flag_capture_layer(self) -> None:
+        """Mark the last attention layer so flash_attn captures weights there."""
+        if self._sackv_aggregator is None:
+            return
+        attn_layers = [
+            m for m in self.compilation_config.static_forward_context.values()
+            if isinstance(m, Attention)
+        ]
+        if attn_layers:
+            attn_layers[-1]._sackv_capture = True
+            logger.debug("SACKV capture layer: %s", attn_layers[-1])
+
+    def _sackv_build_chunk_map(self, req_id: str, prompt_token_ids: list[int]) -> None:
+        """Run SemanticChunker and attach ChunkMap to the request state."""
+        if self._sackv_chunker is None or len(prompt_token_ids) < 256:
+            return
+        import numpy as np
+        # Heuristic: last 128 tokens are the query; the rest is RAG context.
+        context_tokens = prompt_token_ids[:-128] if len(prompt_token_ids) > 128 else prompt_token_ids
+        query_embedding = np.zeros(384, dtype=np.float32)  # MiniLM dim; placeholder
+        try:
+            chunk_map = self._sackv_chunker.chunk(context_tokens, query_embedding)
+            if req_id in self.requests:
+                self.requests[req_id].chunk_map = chunk_map
+            self._sackv_chunk_maps[req_id] = chunk_map
+        except Exception as exc:
+            logger.debug("SACKV chunking skipped for %s: %s", req_id, exc)
+
+    def _sackv_post_decode(
+        self,
+        req_ids: list[str],
+        num_reqs: int,
+        scheduler_output: "SchedulerOutput",
+    ) -> None:
+        """Run AttentionAggregator + SemanticEvictor after a decode-only step."""
+        from vllm.v1.attention.backends.flash_attn import sackv_get_buf, sackv_clear_buf
+        weights = sackv_get_buf()
+        sackv_clear_buf()
+        if not weights:
+            return
+
+        # Update recent_attention for each active request's ChunkMap.
+        for i, req_id in enumerate(req_ids[:num_reqs]):
+            if scheduler_output.num_scheduled_tokens.get(req_id, 0) != 1:
+                continue  # skip prefill requests in mixed batches
+            chunk_map = self._sackv_chunk_maps.get(req_id)
+            if chunk_map and i in weights:
+                self._sackv_aggregator.update(weights[i], chunk_map)  # type: ignore[union-attr]
+
+        # Score and soft-evict low-utility chunks.
+        if self._sackv_evictor is not None:
+            for req_id, chunk_map in list(self._sackv_chunk_maps.items()):
+                if not chunk_map:
+                    continue
+                current_blocks = sum(len(m.blocks) for m in chunk_map.values())
+                if current_blocks == 0:
+                    continue
+                eviction_target = current_blocks - int(0.60 * current_blocks)
+                if eviction_target <= 0:
+                    continue
+                candidates = self._sackv_evictor.select_candidates(chunk_map, eviction_target)
+                for chunk_id in candidates:
+                    chunk_map.pop(chunk_id, None)
+
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
         if self.speculative_config:
@@ -1030,6 +1138,7 @@ class GPUModelRunner(
         for req_id in scheduler_output.finished_req_ids:
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
+            self._sackv_chunk_maps.pop(req_id, None)  # SACKV cleanup
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
@@ -1126,6 +1235,9 @@ class GPUModelRunner(
             )
             self.requests[req_id] = req_state
             self.late_interaction_runner.register_request(req_id, pooling_params)
+            # SACKV: build chunk map for new requests with token IDs
+            if new_req_data.prompt_token_ids:
+                self._sackv_build_chunk_map(req_id, new_req_data.prompt_token_ids)
 
             if sampling_params and sampling_params.prompt_logprobs is not None:
                 self.num_prompt_logprobs[req_id] = (
@@ -3792,6 +3904,14 @@ class GPUModelRunner(
                 **model_kwargs,
             )
 
+        # SACKV: update attention signals and run soft eviction after decode steps.
+        if self._sackv_aggregator is not None and max_num_scheduled_tokens == 1:
+            self._sackv_post_decode(
+                self.input_batch.req_ids,
+                num_reqs,
+                scheduler_output,
+            )
+
         with record_function_or_nullcontext("gpu_model_runner: postprocess"):
             if self.use_aux_hidden_state_outputs:
                 # True when EAGLE 3 is used.
@@ -4628,6 +4748,7 @@ class GPUModelRunner(
                 )
 
         get_offloader().post_init()
+        self._sackv_flag_capture_layer()
 
     def _get_eagle3_aux_layers_from_config(self) -> tuple[int, ...] | None:
         """Extract Eagle3 auxiliary layer indices from speculative config.
