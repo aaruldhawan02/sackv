@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 TRACE_STAGE = "trace_extraction"
 ATTENTION_REDUCTION_RULE = "last_layer_mean_heads_mean_chunk_span_context_only"
 DEFAULT_DECODE_MODE = "greedy"
+DEFAULT_MAX_CONTEXT_LEN = 2048
 
 
 def _to_numpy(value: Any) -> np.ndarray:
@@ -302,6 +303,7 @@ class TransformersTraceRunner:
         model: Any | None = None,
         tokenizer: Any | None = None,
         max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+        max_context_len: int = DEFAULT_MAX_CONTEXT_LEN,
         temperature: float = 0.0,
         top_k: int | None = None,
         top_p: float | None = None,
@@ -315,6 +317,7 @@ class TransformersTraceRunner:
         self._model = model
         self._tokenizer = tokenizer
         self.max_new_tokens = max_new_tokens
+        self.max_context_len = max_context_len
         self.temperature = temperature
         self.top_k = top_k
         self.top_p = top_p
@@ -372,11 +375,11 @@ class TransformersTraceRunner:
         import torch
 
         max_ctx = getattr(self.model.config, "max_position_embeddings", 1024)
-        max_input_len = max_ctx - self.max_new_tokens
+        max_input_len = min(max_ctx - self.max_new_tokens, self.max_context_len)
         if len(input_ids) > max_input_len:
             logger.warning(
-                "Input length %d exceeds model max (%d); truncating to last %d tokens.",
-                len(input_ids), max_ctx, max_input_len,
+                "Input length %d exceeds limit (%d); truncating to last %d tokens.",
+                len(input_ids), max_input_len, max_input_len,
             )
             input_ids = input_ids[-max_input_len:]
 

@@ -123,6 +123,7 @@ def run_trace_stage(args: argparse.Namespace) -> None:
         model_name=_require_model_name(args),
         tokenizer_name=_require_tokenizer_name(args),
         max_new_tokens=args.max_new_tokens,
+        max_context_len=getattr(args, "max_context_len", 2048),
         device=args.device,
     )
     extract_trace_dataset(
@@ -236,6 +237,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=DEFAULT_MAX_NEW_TOKENS,
         help="Max decode steps for tracing.",
+    )
+    parser.add_argument(
+        "--max-context-len",
+        type=int,
+        default=2048,
+        help="Hard cap on prompt length fed to the trace model (prevents OOM on long contexts).",
     )
     parser.add_argument(
         "--device",
