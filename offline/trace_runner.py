@@ -550,7 +550,13 @@ def extract_trace_dataset(
     trace_bundles: list[TraceBundle] = []
     first_debug_payload: tuple[ChunkedExample, TraceBundle, list[Any]] | None = None
 
-    for chunked_example in chunked_examples:
+    try:
+        from tqdm import tqdm
+        iterable = tqdm(chunked_examples, desc="Tracing", unit="ex")
+    except ImportError:
+        iterable = chunked_examples  # type: ignore[assignment]
+
+    for chunked_example in iterable:
         try:
             decode_result = runner._run_manual_decode(chunked_example)
             trace_bundle = _build_trace_bundle(
