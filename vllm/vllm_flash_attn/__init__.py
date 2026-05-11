@@ -10,11 +10,6 @@ from vllm.vllm_flash_attn.flash_attn_interface import (
     is_fa_version_supported,
 )
 
-if not (FA2_AVAILABLE or FA3_AVAILABLE):
-    raise ImportError(
-        "vllm.vllm_flash_attn requires the CUDA flash attention extensions "
-        "(_vllm_fa2_C or _vllm_fa3_C). On ROCm, use upstream flash_attn."
-    )
 
 __all__ = [
     "fa_version_unsupported_reason",
