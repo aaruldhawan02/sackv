@@ -125,6 +125,7 @@ def run_trace_stage(args: argparse.Namespace) -> None:
         model_name=_require_model_name(args),
         tokenizer_name=_require_tokenizer_name(args),
         max_new_tokens=args.max_new_tokens,
+        max_context_len=getattr(args, "max_context_len", 2048),
         device=args.device,
     )
     extract_trace_dataset(
@@ -135,6 +136,17 @@ def run_trace_stage(args: argparse.Namespace) -> None:
         debug_output_path=args.trace_debug_output_path,
         run_config_path=args.run_config_path,
     )
+    # Free the model from GPU before replay (pure-CPU) stage to avoid OOM.
+    import gc
+    runner._model = None
+    runner._tokenizer = None
+    gc.collect()
+    try:
+        import torch
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def run_replay_stage(args: argparse.Namespace) -> None:
@@ -265,6 +277,12 @@ def parse_args() -> argparse.Namespace:
         type=int,
         default=DEFAULT_MAX_NEW_TOKENS,
         help="Max decode steps for tracing.",
+    )
+    parser.add_argument(
+        "--max-context-len",
+        type=int,
+        default=2048,
+        help="Hard cap on prompt length fed to the trace model (prevents OOM on long contexts).",
     )
     parser.add_argument(
         "--device",
