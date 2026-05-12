@@ -140,7 +140,7 @@ print("────────────────────────�
 if os.path.exists(args.evictor):
     assert len(_calls["build_chunk_map"]) > 0, \
         "FAIL: _sackv_build_chunk_map never called — ChunkMap not built"
-    assert any(n > 0 for n, _ in _calls["build_chunk_map"]), \
+    assert any(chunks > 0 for _, chunks in _calls["build_chunk_map"]), \
         "FAIL: ChunkMap was built but has 0 chunks (prompt too short or chunker failed)"
     assert len(_calls["post_decode"]) > 0, \
         "FAIL: _sackv_post_decode never called — aggregator not running"
