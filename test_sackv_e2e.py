@@ -73,6 +73,19 @@ def _patched_post(self, req_ids, num_reqs, scheduler_output):
 _gmr.GPUModelRunner._sackv_build_chunk_map = _patched_build
 _gmr.GPUModelRunner._sackv_post_decode     = _patched_post
 
+# ── Patch _sackv_post_decode again to track freed blocks ────────────────────────
+_freed_blocks_total: list[int] = []
+
+_orig_post_decode_for_freed = _gmr.GPUModelRunner._sackv_post_decode
+
+def _patched_post_decode_for_freed(self, req_ids, num_reqs, scheduler_output):
+    before = sum(self._sackv_freed_blocks.values()) if hasattr(self, '_sackv_freed_blocks') else 0
+    _orig_post_decode_for_freed(self, req_ids, num_reqs, scheduler_output)
+    after = sum(self._sackv_freed_blocks.values()) if hasattr(self, '_sackv_freed_blocks') else 0
+    _freed_blocks_total.append(after - before)
+
+_gmr.GPUModelRunner._sackv_post_decode = _patched_post_decode_for_freed
+
 # ── Build a RAG-style prompt long enough to chunk (>256 tokens) ────────────────
 CONTEXT = """
 The transformer architecture was introduced in the paper "Attention Is All You Need"
@@ -144,6 +157,11 @@ if os.path.exists(args.evictor):
         "FAIL: ChunkMap was built but has 0 chunks (prompt too short or chunker failed)"
     assert len(_calls["post_decode"]) > 0, \
         "FAIL: _sackv_post_decode never called — aggregator not running"
+    total_freed = sum(_freed_blocks_total)
+    print(f"[SACKV] freed_blocks_total={total_freed}")
+    assert total_freed > 0, \
+        "FAIL: _sackv_post_decode ran but freed 0 KV blocks — block zeroing is not working"
+    print("PASS  freed_blocks > 0")
     print("PASS  All SACKV assertions passed.")
 else:
     print("SKIP  No evictor config — assertions skipped (SACKV was disabled).")
