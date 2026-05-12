@@ -164,6 +164,13 @@ class FlashAttentionBackend(AttentionBackend):
         fa_version = get_flash_attn_version()
         return fa_version is not None and fa_version >= 3
 
+    @classmethod
+    def validate_configuration(cls, **kwargs) -> list[str]:
+        invalid_reasons = super().validate_configuration(**kwargs)
+        if get_flash_attn_version() is None:
+            invalid_reasons.append("FlashAttention extension not available")
+        return invalid_reasons
+
     @staticmethod
     def get_impl_cls() -> type["FlashAttentionImpl"]:
         return FlashAttentionImpl
