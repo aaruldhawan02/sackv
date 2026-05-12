@@ -2,8 +2,13 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Datastructures defining a GPU input batch
 
-from dataclasses import dataclass
-from typing import cast
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, cast
+
+if TYPE_CHECKING:
+    from vllm.v1.core.kv_cache_utils import ChunkMap
 
 import numpy as np
 import torch
@@ -51,6 +56,9 @@ class CachedRequestState:
 
     # for pooling models
     pooling_params: PoolingParams | None = None
+
+    # SACKV: semantic chunk map for this request; None for non-RAG requests.
+    chunk_map: ChunkMap | None = None
     pooling_states: PoolingStates | None = None
 
     def __post_init__(self):

@@ -60,6 +60,59 @@ from vllm.v1.kv_cache_interface import AttentionSpec
 
 logger = init_logger(__name__)
 
+# ── SACKV: decode-step attention weight capture ──────────────────────────────
+# Populated by FlashAttentionImpl.forward() on the layer flagged with
+# layer._sackv_capture = True. Cleared by the model runner before each step.
+# Key = position index within the decode batch; value = mean-head attn [S].
+_SACKV_ATTN_BUF: dict[int, torch.Tensor] = {}
+
+
+def sackv_clear_buf() -> None:
+    _SACKV_ATTN_BUF.clear()
+
+
+def sackv_get_buf() -> dict[int, torch.Tensor]:
+    return dict(_SACKV_ATTN_BUF)
+
+
+def _sackv_capture_weights(
+    query: torch.Tensor,
+    key_cache: torch.Tensor,
+    block_table: torch.Tensor,
+    seq_lens: torch.Tensor,
+    scale: float,
+) -> None:
+    """Compute and store per-position attention weights for the decode batch.
+
+    query:       [B, H, head_dim]
+    key_cache:   [total_blocks, block_size, H_kv, head_dim]
+    block_table: [B, max_blocks_per_req] — physical block index per slot
+    seq_lens:    [B] int32 — actual KV sequence length per request
+    """
+    B, H, head_dim = query.shape
+    block_size = key_cache.shape[1]
+    H_kv = key_cache.shape[2]
+    group = H // H_kv
+
+    q_f = query.float()
+    kc_f = key_cache.float()
+
+    for i in range(B):
+        seq_len = int(seq_lens[i])
+        if seq_len == 0:
+            continue
+        n_blk = (seq_len + block_size - 1) // block_size
+        blk_ids = block_table[i, :n_blk]
+        keys = kc_f[blk_ids].reshape(-1, H_kv, head_dim)[:seq_len]   # [S, H_kv, d]
+        if group > 1:
+            keys = keys.repeat_interleave(group, dim=1)               # [S, H, d]
+        scores = torch.einsum("hd,shd->hs", q_f[i], keys) * scale    # [H, S]
+        attn_w = torch.softmax(scores, dim=-1).mean(dim=0)            # [S]
+        _SACKV_ATTN_BUF[i] = attn_w
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+
 
 class FlashAttentionBackend(AttentionBackend):
     accept_output_buffer: bool = True
@@ -110,6 +163,13 @@ class FlashAttentionBackend(AttentionBackend):
     def supports_per_head_quant_scales(cls) -> bool:
         fa_version = get_flash_attn_version()
         return fa_version is not None and fa_version >= 3
+
+    @classmethod
+    def validate_configuration(cls, **kwargs) -> list[str]:
+        invalid_reasons = super().validate_configuration(**kwargs)
+        if get_flash_attn_version() is None:
+            invalid_reasons.append("FlashAttention extension not available")
+        return invalid_reasons
 
     @staticmethod
     def get_impl_cls() -> type["FlashAttentionImpl"]:
@@ -763,6 +823,20 @@ class FlashAttentionImpl(AttentionImpl):
                     num_splits=attn_metadata.max_num_splits,
                     s_aux=self.sinks,
                 )
+                # SACKV: capture attention weights from the designated capture
+                # layer during pure-decode steps (one token per request).
+                if (
+                    getattr(layer, "_sackv_capture", False)
+                    and attn_metadata.max_query_len == 1
+                    and not self.kv_cache_dtype.startswith("fp8")
+                ):
+                    _sackv_capture_weights(
+                        query[:num_actual_tokens],
+                        key_cache,
+                        attn_metadata.block_table,
+                        attn_metadata.seq_lens,
+                        self.scale,
+                    )
                 return output
 
         # Cascade attention (rare case).

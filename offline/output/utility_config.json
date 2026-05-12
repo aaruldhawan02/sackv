@@ -1,0 +1,27 @@
+{
+  "alpha": 0.5,
+  "attention_epsilon": 0.0001,
+  "attention_reduction_rule": "last_layer_mean_heads_mean_chunk_span_context_only",
+  "beta": 0.2,
+  "budget_threshold": 0.8,
+  "delta": 0.1,
+  "eta": 0.0,
+  "feature_order": [
+    "retrieval_score",
+    "recent_attention",
+    "decode_recency_norm",
+    "chunk_length_norm",
+    "position_in_ctx",
+    "intra_chunk_diversity",
+    "inter_chunk_diversity"
+  ],
+  "feature_version": "sackv-features/v2",
+  "gamma": 0.1,
+  "max_new_tokens": 64,
+  "prompt_template_version": "sackv-prompt/v1",
+  "schema_version": "sackv-offline/v1",
+  "selection_source": "replay",
+  "strategy": "fixed",
+  "theta": 0.0,
+  "utility_formula_version": "sackv-utility/v1"
+}

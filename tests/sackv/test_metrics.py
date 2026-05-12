@@ -1,6 +1,6 @@
 import unittest
 
-from offline.metrics import normalize_qa_text, qa_f1_score
+from offline.metrics import exact_match, normalize_qa_text, qa_f1_score
 
 
 class MetricsTest(unittest.TestCase):
@@ -16,6 +16,23 @@ class MetricsTest(unittest.TestCase):
         )
 
         self.assertAlmostEqual(score, 1.0)
+
+
+class ExactMatchTest(unittest.TestCase):
+    def test_exact_match_hit(self):
+        assert exact_match("scientist A", ["scientist A", "A"]) == 1.0
+
+    def test_exact_match_miss(self):
+        assert exact_match("scientist B", ["scientist A"]) == 0.0
+
+    def test_exact_match_normalizes(self):
+        assert exact_match("The Scientist A", ["scientist a"]) == 1.0
+
+    def test_exact_match_empty_references(self):
+        assert exact_match("anything", []) == 0.0
+
+    def test_exact_match_empty_prediction(self):
+        assert exact_match("", ["scientist A"]) == 0.0
 
 
 if __name__ == "__main__":

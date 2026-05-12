@@ -36,6 +36,7 @@ logger = logging.getLogger(__name__)
 TRACE_STAGE = "trace_extraction"
 ATTENTION_REDUCTION_RULE = "last_layer_mean_heads_mean_chunk_span_context_only"
 DEFAULT_DECODE_MODE = "greedy"
+DEFAULT_MAX_CONTEXT_LEN = 2048
 
 
 def _to_numpy(value: Any) -> np.ndarray:
@@ -45,6 +46,8 @@ def _to_numpy(value: Any) -> np.ndarray:
         value = value.detach()
     if hasattr(value, "cpu"):
         value = value.cpu()
+    if hasattr(value, "float"):
+        value = value.float()
     if hasattr(value, "numpy"):
         return value.numpy()
     return np.asarray(value)
@@ -302,6 +305,7 @@ class TransformersTraceRunner:
         model: Any | None = None,
         tokenizer: Any | None = None,
         max_new_tokens: int = DEFAULT_MAX_NEW_TOKENS,
+        max_context_len: int = DEFAULT_MAX_CONTEXT_LEN,
         temperature: float = 0.0,
         top_k: int | None = None,
         top_p: float | None = None,
@@ -315,6 +319,7 @@ class TransformersTraceRunner:
         self._model = model
         self._tokenizer = tokenizer
         self.max_new_tokens = max_new_tokens
+        self.max_context_len = max_context_len
         self.temperature = temperature
         self.top_k = top_k
         self.top_p = top_p
@@ -342,7 +347,7 @@ class TransformersTraceRunner:
             self._model = AutoModelForCausalLM.from_pretrained(
                 self.model_name,
                 attn_implementation="eager",
-                dtype=torch.float16,  # halves memory vs float32 default
+                torch_dtype=torch.bfloat16,
             )
             if hasattr(self._model, "to"):
                 self._model = self._model.to(self.device)
@@ -372,11 +377,11 @@ class TransformersTraceRunner:
         import torch
 
         max_ctx = getattr(self.model.config, "max_position_embeddings", 1024)
-        max_input_len = max_ctx - self.max_new_tokens
+        max_input_len = min(max_ctx - self.max_new_tokens, self.max_context_len)
         if len(input_ids) > max_input_len:
             logger.warning(
-                "Input length %d exceeds model max (%d); truncating to last %d tokens.",
-                len(input_ids), max_ctx, max_input_len,
+                "Input length %d exceeds limit (%d); truncating to last %d tokens.",
+                len(input_ids), max_input_len, max_input_len,
             )
             input_ids = input_ids[-max_input_len:]
 
@@ -386,31 +391,32 @@ class TransformersTraceRunner:
         past_key_values = None
         eos_token_id = getattr(self.tokenizer, "eos_token_id", None)
 
-        for _step in range(self.max_new_tokens):
-            is_prefill = past_key_values is None
-            model_outputs = self.model(
-                input_ids=current_input_ids,
-                past_key_values=past_key_values,
-                use_cache=True,
-                # Skip attention capture on prefill: the (seq×seq) matrix is
-                # ~5-6 GB for long contexts. Decode-step attention is tiny
-                # (1×seq per step) and is what we actually need.
-                output_attentions=capture_attentions and not is_prefill,
-            )
-            if capture_attentions and not is_prefill:
-                attention_vector = reduce_last_token_attention(model_outputs.attentions)
-                per_step_token_attentions.append(attention_vector)
+        with torch.no_grad():
+            for _step in range(self.max_new_tokens):
+                is_prefill = past_key_values is None
+                model_outputs = self.model(
+                    input_ids=current_input_ids,
+                    past_key_values=past_key_values,
+                    use_cache=True,
+                    # Skip attention capture on prefill: the (seq×seq) matrix is
+                    # ~5-6 GB for long contexts. Decode-step attention is tiny
+                    # (1×seq per step) and is what we actually need.
+                    output_attentions=capture_attentions and not is_prefill,
+                )
+                if capture_attentions and not is_prefill:
+                    attention_vector = reduce_last_token_attention(model_outputs.attentions)
+                    per_step_token_attentions.append(attention_vector)
 
-            logits = model_outputs.logits[:, -1, :]
-            next_token = int(torch.argmax(logits, dim=-1).item())
-            generated_ids.append(next_token)
+                logits = model_outputs.logits[:, -1, :]
+                next_token = int(torch.argmax(logits, dim=-1).item())
+                generated_ids.append(next_token)
 
-            if eos_token_id is not None and next_token == eos_token_id:
+                if eos_token_id is not None and next_token == eos_token_id:
+                    past_key_values = getattr(model_outputs, "past_key_values", None)
+                    break
+
                 past_key_values = getattr(model_outputs, "past_key_values", None)
-                break
-
-            past_key_values = getattr(model_outputs, "past_key_values", None)
-            current_input_ids = torch.tensor([[next_token]], dtype=torch.long, device=self.device)
+                current_input_ids = torch.tensor([[next_token]], dtype=torch.long, device=self.device)
 
         generated_text = self.tokenizer.decode(generated_ids, skip_special_tokens=True)
         return {
@@ -419,6 +425,18 @@ class TransformersTraceRunner:
             "per_step_token_attentions": per_step_token_attentions,
             "eos_token_id": eos_token_id,
         }
+
+    def generate_from_token_ids(self, input_ids: list[int]) -> str:
+        """Generate text from pre-tokenized input ids without trace capture.
+
+        Args:
+            input_ids: Pre-tokenized prompt as a list of ints.
+
+        Returns:
+            Generated text string (decoded, special tokens skipped).
+        """
+        result = self._generate_from_input_ids(input_ids, capture_attentions=False)
+        return result["generated_text"]
 
     def generate_from_prompt(self, prompt: str) -> dict[str, Any]:
         """Generate an answer for an arbitrary prompt without trace capture."""
@@ -550,7 +568,13 @@ def extract_trace_dataset(
     trace_bundles: list[TraceBundle] = []
     first_debug_payload: tuple[ChunkedExample, TraceBundle, list[Any]] | None = None
 
-    for chunked_example in chunked_examples:
+    try:
+        from tqdm import tqdm
+        iterable = tqdm(chunked_examples, desc="Tracing", unit="ex")
+    except ImportError:
+        iterable = chunked_examples  # type: ignore[assignment]
+
+    for chunked_example in iterable:
         try:
             decode_result = runner._run_manual_decode(chunked_example)
             trace_bundle = _build_trace_bundle(

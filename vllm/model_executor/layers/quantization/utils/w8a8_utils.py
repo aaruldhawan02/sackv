@@ -21,31 +21,34 @@ def sparse_cutlass_supported() -> bool:
 def cutlass_fp8_supported() -> bool:
     if not current_platform.is_cuda():
         return False
-
-    capability_tuple = current_platform.get_device_capability()
-    capability = -1 if capability_tuple is None else capability_tuple.to_int()
-
-    return ops.cutlass_scaled_mm_supports_fp8(capability)
+    try:
+        capability_tuple = current_platform.get_device_capability()
+        capability = -1 if capability_tuple is None else capability_tuple.to_int()
+        return ops.cutlass_scaled_mm_supports_fp8(capability)
+    except (AttributeError, RuntimeError):
+        return False
 
 
 def cutlass_block_fp8_supported() -> bool:
     if not current_platform.is_cuda():
         return False
-
-    capability_tuple = current_platform.get_device_capability()
-    capability = -1 if capability_tuple is None else capability_tuple.to_int()
-
-    return ops.cutlass_scaled_mm_supports_block_fp8(capability)
+    try:
+        capability_tuple = current_platform.get_device_capability()
+        capability = -1 if capability_tuple is None else capability_tuple.to_int()
+        return ops.cutlass_scaled_mm_supports_block_fp8(capability)
+    except (AttributeError, RuntimeError):
+        return False
 
 
 def cutlass_group_gemm_supported() -> bool:
     if not current_platform.is_cuda():
         return False
-
-    capability_tuple = current_platform.get_device_capability()
-    capability = -1 if capability_tuple is None else capability_tuple.to_int()
-
-    return ops.cutlass_group_gemm_supported(capability)
+    try:
+        capability_tuple = current_platform.get_device_capability()
+        capability = -1 if capability_tuple is None else capability_tuple.to_int()
+        return ops.cutlass_group_gemm_supported(capability)
+    except (AttributeError, RuntimeError):
+        return False
 
 
 CUTLASS_FP8_SUPPORTED = cutlass_fp8_supported()

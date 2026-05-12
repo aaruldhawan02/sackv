@@ -50,6 +50,37 @@ CHUNKING_DEBUG_PATH: Final[Path] = DEBUG_EXAMPLE_DIR / "chunking.json"
 TRACE_DEBUG_PATH: Final[Path] = DEBUG_EXAMPLE_DIR / "trace.json"
 REPLAY_DEBUG_PATH: Final[Path] = DEBUG_EXAMPLE_DIR / "replay.json"
 
+EVAL_RESULTS_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "eval_results.jsonl"
+EVAL_STATS_PATH: Final[Path] = OFFLINE_OUTPUT_DIR / "eval_stats.json"
+DEFAULT_EVAL_BUDGET_FRACTIONS: Final[tuple[float, ...]] = (0.0, 0.2, 0.3, 0.4)
+DEFAULT_EVAL_POLICIES: Final[tuple[str, ...]] = (
+    "no_eviction",
+    "sackv",
+    "logreg",
+    "recency_only",
+    "random",
+)
+DEFAULT_EVICTION_TRIGGER_STEP_FRACTION: Final[float] = 0.25
+FEATURE_SUBSETS: Final[dict[str, tuple[str, ...]]] = {
+    "retrieval_only": ("retrieval_score",),
+    "attention_only": ("recent_attention", "decode_recency_norm"),
+    "retrieval_plus_attention": (
+        "retrieval_score",
+        "recent_attention",
+        "decode_recency_norm",
+        "position_in_ctx",
+    ),
+    "all_7": (
+        "retrieval_score",
+        "recent_attention",
+        "decode_recency_norm",
+        "chunk_length_norm",
+        "position_in_ctx",
+        "intra_chunk_diversity",
+        "inter_chunk_diversity",
+    ),
+}
+
 RESUMABLE_STAGE_ARTIFACTS: Final[dict[str, str]] = {
     "normalized_examples": "examples.jsonl",
     "chunked_examples": "chunked_examples.jsonl",

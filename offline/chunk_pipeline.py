@@ -366,8 +366,16 @@ def prepare_chunked_examples(
         else getattr(embed_model, "model_name", embed_model.__class__.__name__)
     )
 
-    for example in examples:
+    try:
+        from tqdm import tqdm
+        example_iter = tqdm(examples, desc="Chunking", unit="ex")
+    except ImportError:
+        example_iter = examples  # type: ignore[assignment]
+
+    for example in example_iter:
         for strategy in strategies_list:
+            if hasattr(example_iter, "set_postfix"):
+                example_iter.set_postfix(strategy=strategy)
             try:
                 chunked_example = semantic_chunk_offline(
                     example=example,
