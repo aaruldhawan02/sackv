@@ -37,6 +37,9 @@ def parse_args() -> argparse.Namespace:
                    help="Eviction fraction (default 0.30 = 30%%)")
     p.add_argument("--warmup-steps", type=int, default=5)
     p.add_argument("--output", default="offline/output/benchmark_results.json")
+    p.add_argument("--gpu-memory-utilization", type=float, default=0.6,
+                   help="Fraction of GPU memory to use (default 0.6). Lower if other "
+                        "processes are occupying GPU memory.")
     p.add_argument("--dry-run", action="store_true",
                    help="Print structure without running inference")
     return p.parse_args()
@@ -195,7 +198,7 @@ def main() -> None:
     llm_base = LLM(
         model=args.model,
         max_model_len=2048,
-        gpu_memory_utilization=0.6,
+        gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=True,
     )
     baseline = run_pass(llm_base, prompts, gold_answers, args.max_tokens, "no_eviction")
@@ -221,7 +224,7 @@ def main() -> None:
     llm_sackv = LLM(
         model=args.model,
         max_model_len=2048,
-        gpu_memory_utilization=0.6,
+        gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=True,
     )
     sackv_result = run_pass(llm_sackv, prompts, gold_answers, args.max_tokens, "sackv")
