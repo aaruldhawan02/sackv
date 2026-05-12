@@ -61,10 +61,14 @@ def load_musique_prompts(n: int) -> list[tuple[str, str]]:
     for ex in examples[:n]:
         question = ex.get("question", "")
         context_parts = []
-        for para in ex.get("paragraphs", []):
-            context_parts.append(para.get("paragraph_text", ""))
+        for ctx in ex.get("ctxs", ex.get("paragraphs", [])):
+            context_parts.append(ctx.get("text", ctx.get("paragraph_text", "")))
         context = "\n\n".join(context_parts)
-        answer = ex.get("answer", "")
+        answers = ex.get("answers", None)
+        if isinstance(answers, list):
+            answer = answers[0] if answers else ""
+        else:
+            answer = ex.get("answer", "")
         prompt = (
             f"Answer the question based on the context below.\n\n"
             f"Context:\n{context}\n\n"
@@ -85,31 +89,35 @@ def substring_match(generated: str, gold: str) -> float:
 
 # ── Freed-block tracker ────────────────────────────────────────────────────────
 
-def make_freed_block_tracker() -> tuple[dict, object]:
+def make_freed_block_tracker() -> tuple[dict, str]:
     """
-    Monkey-patches GPUModelRunner._sackv_post_decode to accumulate freed block
-    counts without modifying the source. Returns (stats_dict, unpatch_fn).
+    Sets SACKV_STATS_PATH so the EngineCore subprocess writes freed block counts
+    to a temp file. Returns (stats_dict, stats_path). Read stats_dict after
+    generation by calling read_freed_block_stats(stats_dict, stats_path).
     """
+    import tempfile
+    stats_file = tempfile.NamedTemporaryFile(
+        suffix=".json", delete=False, prefix="sackv_stats_"
+    )
+    stats_file.close()
+    os.environ["SACKV_STATS_PATH"] = stats_file.name
+    return {"freed_blocks": 0}, stats_file.name
+
+
+def read_freed_block_stats(stats: dict, stats_path: str) -> None:
+    """Read freed block count written by the EngineCore subprocess."""
     try:
-        from vllm.v1.worker.gpu_model_runner import GPUModelRunner
-    except ImportError:
-        return {"freed_blocks": 0}, lambda: None
-
-    stats = {"freed_blocks": 0}
-    _orig = GPUModelRunner._sackv_post_decode
-
-    def _patched(self, req_ids, num_reqs, scheduler_output):
-        before = sum(self._sackv_freed_blocks.values())
-        _orig(self, req_ids, num_reqs, scheduler_output)
-        after = sum(self._sackv_freed_blocks.values())
-        stats["freed_blocks"] += after - before
-
-    GPUModelRunner._sackv_post_decode = _patched
-
-    def _unpatch():
-        GPUModelRunner._sackv_post_decode = _orig
-
-    return stats, _unpatch
+        with open(stats_path) as f:
+            data = json.load(f)
+        stats["freed_blocks"] = data.get("freed_blocks", 0)
+    except Exception:
+        pass
+    finally:
+        try:
+            os.unlink(stats_path)
+        except Exception:
+            pass
+        os.environ.pop("SACKV_STATS_PATH", None)
 
 
 # ── Theoretical memory calculation ────────────────────────────────────────────
@@ -219,7 +227,7 @@ def main() -> None:
         os.environ["SACKV_WARMUP_STEPS"] = str(args.warmup_steps)
         sackv_enabled = True
 
-    stats, unpatch = make_freed_block_tracker()
+    stats, stats_path = make_freed_block_tracker()
 
     llm_sackv = LLM(
         model=args.model,
@@ -229,8 +237,8 @@ def main() -> None:
     )
     sackv_result = run_pass(llm_sackv, prompts, gold_answers, args.max_tokens, "sackv")
 
+    read_freed_block_stats(stats, stats_path)
     freed_mb = freed_blocks_to_mb(stats["freed_blocks"], llm_sackv) if sackv_enabled else 0.0
-    unpatch()
     del llm_sackv
 
     # ── Results ────────────────────────────────────────────────────────────────

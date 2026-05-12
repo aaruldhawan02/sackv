@@ -883,6 +883,7 @@ class GPUModelRunner(
                 strategy="paragraph",
                 block_size=self.cache_config.block_size,
             )
+            self._sackv_stats_path = _os.environ.get("SACKV_STATS_PATH", "")
             logger.info(
                 "SACKV enabled — evictor config: %s  budget: %.0f%%  warmup: %d steps",
                 config_path, self._sackv_budget_fraction * 100, self._sackv_warmup_steps,
@@ -1003,6 +1004,14 @@ class GPUModelRunner(
                 "SACKV evicted %d blocks for req %s (%.0f%% budget)",
                 freed, req_id[:8], self._sackv_budget_fraction * 100,
             )
+            if getattr(self, "_sackv_stats_path", "") and freed > 0:
+                try:
+                    import json as _json
+                    total = sum(self._sackv_freed_blocks.values())
+                    with open(self._sackv_stats_path, "w") as _f:
+                        _json.dump({"freed_blocks": total}, _f)
+                except Exception:
+                    pass
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
