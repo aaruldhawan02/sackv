@@ -205,7 +205,7 @@ def main() -> None:
 
     llm_base = LLM(
         model=args.model,
-        max_model_len=2048,
+        max_model_len=4096,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=True,
     )
@@ -231,7 +231,7 @@ def main() -> None:
 
     llm_sackv = LLM(
         model=args.model,
-        max_model_len=2048,
+        max_model_len=4096,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=True,
     )
