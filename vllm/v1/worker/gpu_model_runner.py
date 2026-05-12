@@ -839,6 +839,11 @@ class GPUModelRunner(
         self._sackv_aggregator: "_SackvAggregator | None" = None
         self._sackv_evictor: "_SackvEvictor | None" = None
         self._sackv_chunk_maps: "dict[str, _ChunkMap]" = {}
+        self._sackv_decode_steps: dict[str, int] = {}   # decode step counter per request
+        self._sackv_evicted: set[str] = set()           # requests already evicted
+        self._sackv_freed_blocks: dict[str, int] = {}   # freed block count per request
+        self._sackv_budget_fraction: float = 0.30
+        self._sackv_warmup_steps: int = 5
         self._sackv_init()
 
     def _sackv_init(self) -> None:
@@ -852,6 +857,20 @@ class GPUModelRunner(
         if not _os.path.exists(config_path):
             return
         try:
+            self._sackv_budget_fraction = float(
+                _os.environ.get("SACKV_BUDGET", "0.30")
+            )
+        except ValueError:
+            logger.warning("SACKV_BUDGET is not a valid float, using 0.30")
+            self._sackv_budget_fraction = 0.30
+        try:
+            self._sackv_warmup_steps = int(
+                _os.environ.get("SACKV_WARMUP_STEPS", "5")
+            )
+        except ValueError:
+            logger.warning("SACKV_WARMUP_STEPS is not a valid int, using 5")
+            self._sackv_warmup_steps = 5
+        try:
             from transformers import AutoTokenizer
             tokenizer = AutoTokenizer.from_pretrained(
                 self.model_config.model, trust_remote_code=True
@@ -863,7 +882,10 @@ class GPUModelRunner(
                 strategy="paragraph",
                 block_size=self.cache_config.block_size,
             )
-            logger.info("SACKV enabled — evictor config: %s", config_path)
+            logger.info(
+                "SACKV enabled — evictor config: %s  budget: %.0f%%  warmup: %d steps",
+                config_path, self._sackv_budget_fraction * 100, self._sackv_warmup_steps,
+            )
         except Exception as exc:
             logger.warning("SACKV init failed, running without eviction: %s", exc)
 
