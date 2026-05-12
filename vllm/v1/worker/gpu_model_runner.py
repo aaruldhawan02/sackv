@@ -1212,6 +1212,9 @@ class GPUModelRunner(
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
             self._sackv_chunk_maps.pop(req_id, None)  # SACKV cleanup
+            self._sackv_decode_steps.pop(req_id, None)
+            self._sackv_evicted.discard(req_id)
+            self._sackv_freed_blocks.pop(req_id, None)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
