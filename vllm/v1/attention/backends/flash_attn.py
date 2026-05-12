@@ -758,6 +758,23 @@ class FlashAttentionImpl(AttentionImpl):
         # For decoder and cross-attention, use KV cache as before
         key_cache, value_cache = kv_cache.unbind(0)
 
+        # SACKV: capture attention weights here, before the cascade/FA-version
+        # split, so it fires regardless of flash attention version (FA2 or FA3).
+        # _sackv_capture_weights computes Q·K independently using raw tensors.
+        if (
+            getattr(layer, "_sackv_capture", False)
+            and attn_metadata.max_query_len == 1
+            and not self.kv_cache_dtype.startswith("fp8")
+            and self.dcp_world_size == 1
+        ):
+            _sackv_capture_weights(
+                query[:num_actual_tokens],
+                key_cache,
+                attn_metadata.block_table,
+                attn_metadata.seq_lens,
+                self.scale,
+            )
+
         if self.kv_cache_dtype.startswith("fp8"):
             # queries are quantized in the attention layer
             dtype = FlashAttentionBackend.get_fp8_dtype_for_flashattn(
@@ -823,20 +840,6 @@ class FlashAttentionImpl(AttentionImpl):
                     num_splits=attn_metadata.max_num_splits,
                     s_aux=self.sinks,
                 )
-                # SACKV: capture attention weights from the designated capture
-                # layer during pure-decode steps (one token per request).
-                if (
-                    getattr(layer, "_sackv_capture", False)
-                    and attn_metadata.max_query_len == 1
-                    and not self.kv_cache_dtype.startswith("fp8")
-                ):
-                    _sackv_capture_weights(
-                        query[:num_actual_tokens],
-                        key_cache,
-                        attn_metadata.block_table,
-                        attn_metadata.seq_lens,
-                        self.scale,
-                    )
                 return output
 
         # Cascade attention (rare case).
