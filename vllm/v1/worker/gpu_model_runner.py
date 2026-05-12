@@ -197,6 +197,7 @@ from vllm.v1.worker.workspace import lock_workspace
 
 # SACKV optional imports — gracefully disabled if components are missing.
 import os as _os
+import math as _math
 try:
     from vllm.sackv.attention_aggregator import AttentionAggregator as _SackvAggregator
     from vllm.sackv.chunker import SemanticChunker as _SackvChunker
@@ -923,35 +924,85 @@ class GPUModelRunner(
         num_reqs: int,
         scheduler_output: "SchedulerOutput",
     ) -> None:
-        """Run AttentionAggregator + SemanticEvictor after a decode-only step."""
+        """Aggregate attention weights and run one-shot KV block eviction."""
         from vllm.v1.attention.backends.flash_attn import sackv_get_buf, sackv_clear_buf
         weights = sackv_get_buf()
         sackv_clear_buf()
         if not weights:
             return
 
-        # Update recent_attention for each active request's ChunkMap.
+        block_size = self.cache_config.block_size
+
         for i, req_id in enumerate(req_ids[:num_reqs]):
             if scheduler_output.num_scheduled_tokens.get(req_id, 0) != 1:
                 continue  # skip prefill requests in mixed batches
+
             chunk_map = self._sackv_chunk_maps.get(req_id)
-            if chunk_map and i in weights:
+            if not chunk_map:
+                continue
+
+            # ── Attention aggregation ──────────────────────────────────────
+            if i in weights:
                 self._sackv_aggregator.update(weights[i], chunk_map)  # type: ignore[union-attr]
 
-        # Score and soft-evict low-utility chunks.
-        if self._sackv_evictor is not None:
-            for req_id, chunk_map in list(self._sackv_chunk_maps.items()):
-                if not chunk_map:
+            # ── Eviction scheduling ────────────────────────────────────────
+            self._sackv_decode_steps[req_id] = (
+                self._sackv_decode_steps.get(req_id, 0) + 1
+            )
+            if req_id in self._sackv_evicted:
+                continue
+            if self._sackv_decode_steps[req_id] < self._sackv_warmup_steps:
+                continue
+            if self._sackv_evictor is None:
+                continue
+
+            # ── Compute eviction target ────────────────────────────────────
+            total_chunk_blocks = sum(
+                _math.ceil((m.token_end_real - m.token_start) / block_size)
+                for m in chunk_map.values()
+            )
+            eviction_target = max(1, int(total_chunk_blocks * self._sackv_budget_fraction))
+            candidates = self._sackv_evictor.select_candidates(chunk_map, eviction_target)
+            if not candidates:
+                self._sackv_evicted.add(req_id)
+                continue
+
+            # ── Look up physical block IDs from the block table ────────────
+            try:
+                block_table_np = self.input_batch.block_table.block_tables[0].np
+                req_block_row = block_table_np[i]  # physical block IDs for this request
+            except (IndexError, AttributeError, KeyError) as exc:
+                logger.debug("SACKV could not read block table for %s: %s", req_id, exc)
+                self._sackv_evicted.add(req_id)
+                continue
+
+            # ── Zero KV cache for evicted chunks ───────────────────────────
+            freed = 0
+            for chunk_id in candidates:
+                meta = chunk_map.pop(chunk_id, None)
+                if meta is None:
                     continue
-                current_blocks = sum(len(m.blocks) for m in chunk_map.values())
-                if current_blocks == 0:
-                    continue
-                eviction_target = current_blocks - int(0.60 * current_blocks)
-                if eviction_target <= 0:
-                    continue
-                candidates = self._sackv_evictor.select_candidates(chunk_map, eviction_target)
-                for chunk_id in candidates:
-                    chunk_map.pop(chunk_id, None)
+                blk_start = meta.token_start // block_size
+                blk_end = _math.ceil(meta.token_end_real / block_size)
+                physical_blocks = req_block_row[blk_start:blk_end]
+                for blk_id in physical_blocks:
+                    if blk_id <= 0:
+                        continue  # unallocated / padding
+                    for kv_tensor in self.kv_caches:
+                        try:
+                            kv_tensor[:, blk_id].zero_()
+                        except (IndexError, RuntimeError):
+                            pass
+                    freed += 1
+
+            self._sackv_freed_blocks[req_id] = (
+                self._sackv_freed_blocks.get(req_id, 0) + freed
+            )
+            self._sackv_evicted.add(req_id)
+            logger.debug(
+                "SACKV evicted %d blocks for req %s (%.0f%% budget)",
+                freed, req_id[:8], self._sackv_budget_fraction * 100,
+            )
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
