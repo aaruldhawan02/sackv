@@ -969,9 +969,12 @@ class GPUModelRunner(
                 continue
 
             # ── Look up physical block IDs from the block table ────────────
+            # input_block_tables[0] is gathered by gather_block_tables and indexed
+            # by batch position i (not request pool slot); block_tables[0] is
+            # indexed by pool slot so must not be used here.
             try:
-                block_table_np = self.input_batch.block_table.block_tables[0].np
-                req_block_row = block_table_np[i]  # physical block IDs for this request
+                block_table_tensor = self.input_batch.block_table.input_block_tables[0]
+                req_block_row = block_table_tensor[i].cpu().numpy()
             except (IndexError, AttributeError, KeyError) as exc:
                 logger.debug("SACKV could not read block table for %s: %s", req_id, exc)
                 self._sackv_evicted.add(req_id)
