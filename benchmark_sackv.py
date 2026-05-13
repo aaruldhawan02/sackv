@@ -123,17 +123,17 @@ def read_freed_block_stats(stats: dict, stats_path: str) -> None:
 # ── Theoretical memory calculation ────────────────────────────────────────────
 
 def freed_blocks_to_mb(freed_blocks: int, llm) -> float:
-    """Convert freed block count to MB using the model runner's kv_cache shape."""
+    """Compute theoretical MB freed from model config (works across subprocess boundary)."""
     try:
-        runner = llm.llm_engine.model_executor.driver_worker.model_runner
-        if not runner.kv_caches:
-            return 0.0
-        kv = runner.kv_caches[0]
-        # shape: (2, num_blocks, block_size, num_kv_heads, head_size)
-        elements_per_block = kv.numel() // kv.shape[1]
-        bytes_per_block_per_layer = elements_per_block * kv.element_size()
-        num_layers = len(runner.kv_caches)
-        return freed_blocks * bytes_per_block_per_layer * num_layers / 1e6
+        engine = llm.llm_engine
+        block_size = engine.cache_config.block_size
+        hf_cfg = engine.model_config.hf_config
+        num_layers = hf_cfg.num_hidden_layers
+        num_kv_heads = hf_cfg.num_key_value_heads
+        head_dim = hf_cfg.hidden_size // hf_cfg.num_attention_heads
+        dtype_bytes = 2  # bfloat16
+        bytes_per_block = 2 * block_size * num_kv_heads * head_dim * dtype_bytes * num_layers
+        return freed_blocks * bytes_per_block / 1e6
     except Exception:
         return 0.0
 

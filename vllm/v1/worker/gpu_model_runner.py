@@ -983,8 +983,11 @@ class GPUModelRunner(
                 continue
 
             # ── Zero KV cache for evicted chunks ───────────────────────────
+            # candidates are ranked lowest-utility first; stop after budget.
             freed = 0
             for chunk_id in candidates:
+                if freed >= eviction_target:
+                    break
                 meta = chunk_map.pop(chunk_id, None)
                 if meta is None:
                     continue
