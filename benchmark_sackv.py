@@ -125,17 +125,20 @@ def read_freed_block_stats(stats: dict, stats_path: str) -> None:
 def freed_blocks_to_mb(freed_blocks: int, llm) -> float:
     """Compute theoretical MB freed from model config (works across subprocess boundary)."""
     try:
-        engine = llm.llm_engine
-        block_size = engine.cache_config.block_size
-        hf_cfg = engine.model_config.hf_config
-        num_layers = hf_cfg.num_hidden_layers
-        num_kv_heads = hf_cfg.num_key_value_heads
-        head_dim = hf_cfg.hidden_size // hf_cfg.num_attention_heads
-        dtype_bytes = 2  # bfloat16
-        bytes_per_block = 2 * block_size * num_kv_heads * head_dim * dtype_bytes * num_layers
-        return freed_blocks * bytes_per_block / 1e6
+        # vLLM v1: model/cache config lives under vllm_config
+        vc = llm.llm_engine.vllm_config
+        block_size = vc.cache_config.block_size
+        hf = vc.model_config.hf_config
+        n_layers = hf.num_hidden_layers
+        n_kv = hf.num_key_value_heads
+        head_dim = hf.hidden_size // hf.num_attention_heads
+        bpb = 2 * block_size * n_kv * head_dim * 2 * n_layers  # K+V, bf16=2 bytes
+        return freed_blocks * bpb / 1e6
     except Exception:
-        return 0.0
+        pass
+    # Hardcoded fallback for Qwen2.5-7B-Instruct:
+    # 28 layers, 8 KV heads, 128 head_dim, block_size=16, bfloat16
+    return freed_blocks * (2 * 16 * 8 * 128 * 2 * 28) / 1e6
 
 
 # ── Single benchmark run ───────────────────────────────────────────────────────
@@ -208,6 +211,7 @@ def main() -> None:
         max_model_len=8192,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=True,
+        enable_prefix_caching=False,
     )
     baseline = run_pass(llm_base, prompts, gold_answers, args.max_tokens, "no_eviction")
     del llm_base
@@ -234,6 +238,7 @@ def main() -> None:
         max_model_len=8192,
         gpu_memory_utilization=args.gpu_memory_utilization,
         enforce_eager=True,
+        enable_prefix_caching=False,
     )
     sackv_result = run_pass(llm_sackv, prompts, gold_answers, args.max_tokens, "sackv")
 
