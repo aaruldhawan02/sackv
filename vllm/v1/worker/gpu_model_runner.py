@@ -908,11 +908,21 @@ class GPUModelRunner(
         if self._sackv_chunker is None or len(prompt_token_ids) < 256:
             return
         import numpy as np
-        # Heuristic: last 128 tokens are the query; the rest is RAG context.
-        context_tokens = prompt_token_ids[:-128] if len(prompt_token_ids) > 128 else prompt_token_ids
-        query_embedding = np.zeros(384, dtype=np.float32)  # MiniLM dim; placeholder
+        # Skip the first 2 blocks (32 tokens) which hold the instruction prefix
+        # (e.g. "Answer the question based on the context below.\n\nContext:\n").
+        # Evicting those blocks causes the model to lose its task framing entirely.
+        SKIP = 32
+        if len(prompt_token_ids) <= SKIP + 128:
+            return
+        context_tokens = prompt_token_ids[SKIP:-128]
+        query_embedding = np.zeros(384, dtype=np.float32)
         try:
             chunk_map = self._sackv_chunker.chunk(context_tokens, query_embedding)
+            # Shift token positions to be absolute (relative to the full prompt).
+            for meta in chunk_map.values():
+                meta.token_start += SKIP
+                meta.token_end += SKIP
+                meta.token_end_real += SKIP
             if req_id in self.requests:
                 self.requests[req_id].chunk_map = chunk_map
             self._sackv_chunk_maps[req_id] = chunk_map
@@ -1020,6 +1030,20 @@ class GPUModelRunner(
                         _json.dump({"freed_blocks": total}, _f)
                 except Exception:
                     pass
+
+        # Once every active request has been evicted, stop capturing attention
+        # weights — the Q·K recompute on every decode step is the main source
+        # of SACKV latency overhead and is no longer needed.
+        if req_ids[:num_reqs] and all(
+            r in self._sackv_evicted for r in req_ids[:num_reqs]
+        ):
+            try:
+                from vllm.attention import Attention
+                for m in self.compilation_config.static_forward_context.values():
+                    if isinstance(m, Attention) and getattr(m, "_sackv_capture", False):
+                        m._sackv_capture = False
+            except Exception:
+                pass
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
