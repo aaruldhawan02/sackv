@@ -197,6 +197,7 @@ from vllm.v1.worker.workspace import lock_workspace
 
 # SACKV optional imports — gracefully disabled if components are missing.
 import os as _os
+import math as _math
 try:
     from vllm.sackv.attention_aggregator import AttentionAggregator as _SackvAggregator
     from vllm.sackv.chunker import SemanticChunker as _SackvChunker
@@ -839,6 +840,11 @@ class GPUModelRunner(
         self._sackv_aggregator: "_SackvAggregator | None" = None
         self._sackv_evictor: "_SackvEvictor | None" = None
         self._sackv_chunk_maps: "dict[str, _ChunkMap]" = {}
+        self._sackv_decode_steps: dict[str, int] = {}   # decode step counter per request
+        self._sackv_evicted: set[str] = set()           # requests already evicted
+        self._sackv_freed_blocks: dict[str, int] = {}   # freed block count per request
+        self._sackv_budget_fraction: float = 0.30
+        self._sackv_warmup_steps: int = 5
         self._sackv_init()
 
     def _sackv_init(self) -> None:
@@ -852,6 +858,20 @@ class GPUModelRunner(
         if not _os.path.exists(config_path):
             return
         try:
+            self._sackv_budget_fraction = float(
+                _os.environ.get("SACKV_BUDGET", "0.30")
+            )
+        except ValueError:
+            logger.warning("SACKV_BUDGET is not a valid float, using 0.30")
+            self._sackv_budget_fraction = 0.30
+        try:
+            self._sackv_warmup_steps = int(
+                _os.environ.get("SACKV_WARMUP_STEPS", "5")
+            )
+        except ValueError:
+            logger.warning("SACKV_WARMUP_STEPS is not a valid int, using 5")
+            self._sackv_warmup_steps = 5
+        try:
             from transformers import AutoTokenizer
             tokenizer = AutoTokenizer.from_pretrained(
                 self.model_config.model, trust_remote_code=True
@@ -863,7 +883,11 @@ class GPUModelRunner(
                 strategy="paragraph",
                 block_size=self.cache_config.block_size,
             )
-            logger.info("SACKV enabled — evictor config: %s", config_path)
+            self._sackv_stats_path = _os.environ.get("SACKV_STATS_PATH", "")
+            logger.info(
+                "SACKV enabled — evictor config: %s  budget: %.0f%%  warmup: %d steps",
+                config_path, self._sackv_budget_fraction * 100, self._sackv_warmup_steps,
+            )
         except Exception as exc:
             logger.warning("SACKV init failed, running without eviction: %s", exc)
 
@@ -884,11 +908,21 @@ class GPUModelRunner(
         if self._sackv_chunker is None or len(prompt_token_ids) < 256:
             return
         import numpy as np
-        # Heuristic: last 128 tokens are the query; the rest is RAG context.
-        context_tokens = prompt_token_ids[:-128] if len(prompt_token_ids) > 128 else prompt_token_ids
-        query_embedding = np.zeros(384, dtype=np.float32)  # MiniLM dim; placeholder
+        # Skip the first 2 blocks (32 tokens) which hold the instruction prefix
+        # (e.g. "Answer the question based on the context below.\n\nContext:\n").
+        # Evicting those blocks causes the model to lose its task framing entirely.
+        SKIP = 32
+        if len(prompt_token_ids) <= SKIP + 128:
+            return
+        context_tokens = prompt_token_ids[SKIP:-128]
+        query_embedding = np.zeros(384, dtype=np.float32)
         try:
             chunk_map = self._sackv_chunker.chunk(context_tokens, query_embedding)
+            # Shift token positions to be absolute (relative to the full prompt).
+            for meta in chunk_map.values():
+                meta.token_start += SKIP
+                meta.token_end += SKIP
+                meta.token_end_real += SKIP
             if req_id in self.requests:
                 self.requests[req_id].chunk_map = chunk_map
             self._sackv_chunk_maps[req_id] = chunk_map
@@ -901,35 +935,115 @@ class GPUModelRunner(
         num_reqs: int,
         scheduler_output: "SchedulerOutput",
     ) -> None:
-        """Run AttentionAggregator + SemanticEvictor after a decode-only step."""
+        """Aggregate attention weights and run one-shot KV block eviction."""
         from vllm.v1.attention.backends.flash_attn import sackv_get_buf, sackv_clear_buf
         weights = sackv_get_buf()
         sackv_clear_buf()
         if not weights:
             return
 
-        # Update recent_attention for each active request's ChunkMap.
+        block_size = self.cache_config.block_size
+
         for i, req_id in enumerate(req_ids[:num_reqs]):
             if scheduler_output.num_scheduled_tokens.get(req_id, 0) != 1:
                 continue  # skip prefill requests in mixed batches
+
             chunk_map = self._sackv_chunk_maps.get(req_id)
-            if chunk_map and i in weights:
+            if not chunk_map:
+                continue
+
+            # ── Attention aggregation ──────────────────────────────────────
+            if i in weights:
                 self._sackv_aggregator.update(weights[i], chunk_map)  # type: ignore[union-attr]
 
-        # Score and soft-evict low-utility chunks.
-        if self._sackv_evictor is not None:
-            for req_id, chunk_map in list(self._sackv_chunk_maps.items()):
-                if not chunk_map:
+            # ── Eviction scheduling ────────────────────────────────────────
+            self._sackv_decode_steps[req_id] = (
+                self._sackv_decode_steps.get(req_id, 0) + 1
+            )
+            if req_id in self._sackv_evicted:
+                continue
+            if self._sackv_decode_steps[req_id] < self._sackv_warmup_steps:
+                continue
+            if self._sackv_evictor is None:
+                continue
+
+            # ── Compute eviction target ────────────────────────────────────
+            total_chunk_blocks = sum(
+                _math.ceil((m.token_end_real - m.token_start) / block_size)
+                for m in chunk_map.values()
+            )
+            eviction_target = max(1, int(total_chunk_blocks * self._sackv_budget_fraction))
+            candidates = self._sackv_evictor.select_candidates(chunk_map, eviction_target)
+            if not candidates:
+                self._sackv_evicted.add(req_id)
+                continue
+
+            # ── Look up physical block IDs from the block table ────────────
+            # block_table.np is indexed by pool slot (req_id_to_index), not
+            # batch position i.  block_tables[0] is the first KV cache group.
+            try:
+                pool_slot = self.input_batch.req_id_to_index.get(req_id)
+                if pool_slot is None:
+                    self._sackv_evicted.add(req_id)
                     continue
-                current_blocks = sum(len(m.blocks) for m in chunk_map.values())
-                if current_blocks == 0:
+                req_block_row = self.input_batch.block_table[0].get_numpy_array()[pool_slot]
+            except (IndexError, AttributeError, KeyError) as exc:
+                logger.debug("SACKV could not read block table for %s: %s", req_id, exc)
+                self._sackv_evicted.add(req_id)
+                continue
+
+            # ── Zero KV cache for evicted chunks ───────────────────────────
+            # candidates are ranked lowest-utility first; stop after budget.
+            freed = 0
+            for chunk_id in candidates:
+                if freed >= eviction_target:
+                    break
+                meta = chunk_map.pop(chunk_id, None)
+                if meta is None:
                     continue
-                eviction_target = current_blocks - int(0.60 * current_blocks)
-                if eviction_target <= 0:
-                    continue
-                candidates = self._sackv_evictor.select_candidates(chunk_map, eviction_target)
-                for chunk_id in candidates:
-                    chunk_map.pop(chunk_id, None)
+                blk_start = meta.token_start // block_size
+                blk_end = _math.ceil(meta.token_end_real / block_size)
+                physical_blocks = req_block_row[blk_start:blk_end]
+                for blk_id in physical_blocks:
+                    if blk_id <= 0:
+                        continue  # unallocated / padding
+                    for kv_tensor in self.kv_caches:
+                        try:
+                            kv_tensor[:, blk_id].zero_()
+                        except (IndexError, RuntimeError):
+                            pass
+                    freed += 1
+
+            self._sackv_freed_blocks[req_id] = (
+                self._sackv_freed_blocks.get(req_id, 0) + freed
+            )
+            self._sackv_evicted.add(req_id)
+            logger.debug(
+                "SACKV evicted %d blocks for req %s (%.0f%% budget)",
+                freed, req_id[:8], self._sackv_budget_fraction * 100,
+            )
+            if getattr(self, "_sackv_stats_path", "") and freed > 0:
+                try:
+                    import json as _json
+                    total = sum(self._sackv_freed_blocks.values())
+                    with open(self._sackv_stats_path, "w") as _f:
+                        _json.dump({"freed_blocks": total}, _f)
+                except Exception:
+                    pass
+
+        # Once every active request has been evicted, stop capturing attention
+        # weights — the Q·K recompute on every decode step is the main source
+        # of SACKV latency overhead and is no longer needed.
+        if req_ids[:num_reqs] and all(
+            r in self._sackv_evicted for r in req_ids[:num_reqs]
+        ):
+            try:
+                from vllm.attention import Attention
+                for m in self.compilation_config.static_forward_context.values():
+                    if isinstance(m, Attention) and getattr(m, "_sackv_capture", False):
+                        m._sackv_capture = False
+            except Exception:
+                pass
 
     def update_max_model_len(self, max_model_len: int) -> None:
         self.max_model_len = max_model_len
@@ -1139,6 +1253,9 @@ class GPUModelRunner(
             self.requests.pop(req_id, None)
             self.num_prompt_logprobs.pop(req_id, None)
             self._sackv_chunk_maps.pop(req_id, None)  # SACKV cleanup
+            self._sackv_decode_steps.pop(req_id, None)
+            self._sackv_evicted.discard(req_id)
+            self._sackv_freed_blocks.pop(req_id, None)
         self.late_interaction_runner.on_requests_finished(
             scheduler_output.finished_req_ids
         )
